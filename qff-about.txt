@@ -28,10 +28,9 @@ Credits:
 • CTkToolTip — Tooltip widget
 
 Links:
-• GitLab Repository: https://gitlab.com/hadoukez/quickffsync
-• GitHub Mirror: https://github.com/hadoooooouken/QuickFFSync
+• GitHub Repository: https://github.com/hadoooooouken/QuickFFSync
 • FFmpeg Official: https://ffmpeg.org/
 • FFmpeg QuickSync guide: https://trac.ffmpeg.org/wiki/Hardware/QuickSync
 • Intel Quick Sync (support & docs): https://www.intel.com/content/www/us/en/support/articles/000029338/graphics.html
 
-For support and bug reports, please use the GitLab repository.
+For support and bug reports, please use the GitHub repository.

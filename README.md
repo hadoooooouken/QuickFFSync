@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/gitlab/v/release/hadoukez%2Fquickffsync?gitlab_url=https%3A%2F%2Fgitlab.com&color=blue&label=Version) ![License](https://img.shields.io/gitlab/license/hadoukez%2Fquickffsync?gitlab_url=https%3A%2F%2Fgitlab.com&color=green) ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white) ![Intel](https://img.shields.io/badge/Intel-QSV-0071C5?logo=intel&logoColor=white)
+![Version](https://img.shields.io/github/v/release/hadoooooouken/QuickFFSync?color=blue&label=Version) ![License](https://img.shields.io/github/license/hadoooooouken/QuickFFSync?color=green) ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white) ![Intel](https://img.shields.io/badge/Intel-QSV-0071C5?logo=intel&logoColor=white)
 
 ![qff-mainwindow_start](screenshots/qff-mainwindow_start.png)
 
@@ -59,9 +59,9 @@ FFmpeg Windows builds links: [Windows builds from gyan.dev](https://www.gyan.dev
 
 #### 1. Download the Executable (Recommended) 🚀
 
-The easiest way to get started is to download the latest release executable (`.exe`) from the [Releases](https://gitlab.com/hadoukez/quickffsync/-/releases) page.
+The easiest way to get started is to download the latest release executable (`.exe`) from the [Releases](https://github.com/hadoooooouken/QuickFFSync/releases) page.
 
-1.  Go to the [Releases](https://gitlab.com/hadoukez/quickffsync/-/releases) section of this repository.
+1.  Go to the [Releases](https://github.com/hadoooooouken/QuickFFSync/releases) section of this repository.
 2.  Download the `QuickFFSync.exe` file.
 3.  Run the executable.
 
@@ -71,7 +71,7 @@ If you want to run the application from its Python source code:
 
 1.  **Clone the repository:**
     ```
-    git clone https://gitlab.com/hadoukez/QuickFFSync.git
+    git clone https://github.com/hadoooooouken/QuickFFSync.git
     cd QuickFFSync
     ```
 2.  **Install dependencies:**
@@ -155,15 +155,15 @@ If you have a suggestion that would make this better, you can simply open an iss
 ## Notes
 
 - This app is designed for Intel CPUs that support **Quick Sync hardware encoding**
-- For NVIDIA GPUs, consider using [nvencFFX](https://gitlab.com/hadoukez/nvencffx).
-- For AMD GPUs, consider using [RedFFmpegatron](https://gitlab.com/hadoukez/redffmpegatron).
+- For NVIDIA GPUs, consider using [nvencFFX](https://github.com/hadoooooouken/nvencFFX).
+- For AMD GPUs, consider using [RedFFmpegatron](https://github.com/hadoooooouken/RedFFmpegatron).
 - The tool is intended for Windows only.
 
 ## License
 
 QuickFFSync is licensed under the MIT License — Modified for QuickFFSync.
 
-© 2026 hadouken (GitLab) / hadoooooouken (GitHub)
+© 2026 hadouken
 
 You are free to use, copy, modify, merge, publish, distribute, sublicense,
 and/or sell copies of this software, **provided that**:
@@ -171,7 +171,7 @@ and/or sell copies of this software, **provided that**:
 1. The above copyright notice and this permission notice are included in
    all copies or substantial portions of the software.
 2. Any public fork, mirror, or redistribution must include a clear reference
-   to the original repository: https://gitlab.com/hadoukez/quickffsync
+   to the original repository: https://github.com/hadoooooouken/QuickFFSync
 3. The name "QuickFFSync", "hadouken", or "hadoooooouken" may not be used to
    endorse or promote derivative products without explicit written permission.
 
