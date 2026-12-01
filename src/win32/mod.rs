@@ -1,0 +1,138 @@
+//! Thin Win32 helpers.
+
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::{
+        HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            GetClientRect, GetForegroundWindow, GetSystemMetrics, SM_CXSCREEN, SW_SHOWNORMAL,
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
+    },
+};
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        attribute: u32,
+        value: *const c_void,
+        size: u32,
+    ) -> i32;
+}
+
+/// The Win32 handle of an eframe window.
+pub fn hwnd(window: &impl HasWindowHandle) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+/// `get_real_dpi`: display scaling in percent (`int(round(dpi / 96 * 100))`), from the
+/// DPI of the foreground window's monitor or else the system DPI. Valid before eframe
+/// creates a window because the manifest declares per-monitor DPI awareness.
+pub fn display_scaling() -> f32 {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let dpi = match unsafe { GetDpiForWindow(hwnd) } {
+        0 => unsafe { GetDpiForSystem() },
+        dpi => dpi,
+    };
+    (dpi as f32 / 96.0 * 100.0).round()
+}
+
+/// Dark title bar.
+///
+/// Must run before the window is first shown (eframe keeps it hidden until the first
+/// frame): switching an already visible window on Windows 10 only repaints the caption
+/// text, leaving it on a dark patch over the light title bar.
+pub fn use_dark_title_bar(window: &impl HasWindowHandle) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let enabled: i32 = 1;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 since Windows 10 20H1, 19 on builds 1809-1909
+    for attribute in [20, 19] {
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&raw const enabled).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+        if hr >= 0 {
+            break;
+        }
+    }
+}
+
+/// Centred horizontally on the primary screen, 50 px from the top. These are
+/// physical pixels: the client width is centred, the frame's top-left corner is placed.
+pub fn center_window(window: &impl HasWindowHandle) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let mut rect = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        return;
+    }
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let x = screen_width / 2 - (rect.right - rect.left) / 2;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            50,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// `os.startfile`: opens `path` with its default application.
+pub fn open_file(path: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Values up to 32 are error codes; apart from SE_ERR_NOASSOC they match Win32 errors
+    match result as usize {
+        31 => Err("No application is associated with this file type".to_owned()),
+        code @ 0..=32 => Err(std::io::Error::from_raw_os_error(code as i32).to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Selects a file in Explorer, or opens a folder.
+pub fn explore(path: &str) {
+    let path = path.trim_matches(|c| matches!(c, '"' | '\'' | ' '));
+    if path.is_empty() {
+        return;
+    }
+    let mut target = Path::new(path);
+    if !target.exists() {
+        match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p.exists() => target = p,
+            _ => return,
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("explorer");
+    if target.is_file() {
+        cmd.raw_arg(format!("/select,\"{}\"", target.display()));
+    } else {
+        cmd.arg(target);
+    }
+    let _ = cmd.spawn();
+}

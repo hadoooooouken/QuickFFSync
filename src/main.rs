@@ -1,22 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[allow(dead_code)] // Wired into app.rs in Phase 3
+mod app;
 pub mod config;
-#[allow(dead_code)] // Wired into app.rs in Phase 3
+#[allow(dead_code)] // Remaining modules/items (streams, preview_clip) wired in Phases 4–8
 pub mod core;
 pub mod ui;
+#[cfg(windows)]
+mod win32;
 
+use app::QuickFfsyncApp;
 use eframe::egui;
-use ui::{
-    dialogs::{Dialog, Kind, Outcome},
-    theme::{colors, dimensions},
-    widgets::{
-        ButtonKind, EntryStyle, PresetItem, bold_button, button, cell, checkbox, checkbox_enabled,
-        colored_label, cross_button, file_drag_drop_overlay, handle_dropped_files, label,
-        option_menu, place, preset_menu, progress_bar, radio_value, reset_button, row,
-        section_frame, sub_rect, text_checkbox, trim_slider,
-    },
-};
 
 /// Main window title.
 pub const WINDOW_TITLE: &str = concat!("QuickFFSync ", env!("CARGO_PKG_VERSION"));
@@ -73,205 +66,13 @@ fn wgpu_setup() -> eframe::egui_wgpu::WgpuSetup {
     setup.into()
 }
 
-struct QuickFfsyncApp {
-    entry_active: String,
-    entry_disabled: String,
-    icq: bool,
-    disabled_chk: bool,
-    codec: String,
-    preset: String,
-    preset_id: String,
-    presets: Vec<PresetItem>,
-    section_open: bool,
-    trim_start: f32,
-    trim_end: f32,
-    dialog: Option<Dialog<()>>,
-}
-
-impl Default for QuickFfsyncApp {
-    fn default() -> Self {
-        Self {
-            entry_active: String::new(),
-            entry_disabled: "auto".to_owned(),
-            icq: true,
-            disabled_chk: false,
-            codec: "hevc".to_owned(),
-            preset: "medium".to_owned(),
-            preset_id: "vfx/old_crt_tv".to_owned(),
-            presets: vec![
-                PresetItem {
-                    id: "audio/downmix_to_mono".to_owned(),
-                    group: "audio".to_owned(),
-                    name: "downmix_to_mono".to_owned(),
-                },
-                PresetItem {
-                    id: "vfx/old_crt_tv".to_owned(),
-                    group: "vfx".to_owned(),
-                    name: "old_crt_tv".to_owned(),
-                },
-                PresetItem {
-                    id: "video/force_10bit".to_owned(),
-                    group: "video".to_owned(),
-                    name: "force_10bit".to_owned(),
-                },
-            ],
-            section_open: true,
-            trim_start: 0.15,
-            trim_end: 0.85,
-            dialog: None,
-        }
-    }
-}
-
-impl eframe::App for QuickFfsyncApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some(paths) = handle_dropped_files(ui.ctx()) {
-            self.entry_active = paths[0].display().to_string();
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            let h = dimensions::WIDGET_HEIGHT;
-            let r = row(ui, h);
-            place(ui, cell(r, 16.0, 260.0), |ui| {
-                ui.heading(WINDOW_TITLE);
-            });
-            place(ui, cell(r, 300.0, 200.0), |ui| {
-                colored_label(ui, "Phase 1 — Design System", colors::PLACEHOLDER);
-            });
-
-            ui.add_space(6.0);
-            let r = row(ui, h);
-            place(ui, cell(r, 16.0, 100.0), |ui| label(ui, "Input File:"));
-            place(ui, cell(r, 120.0, 350.0), |ui| {
-                ui::widgets::entry(
-                    ui,
-                    "preview_active",
-                    egui::vec2(350.0, h),
-                    &mut self.entry_active,
-                    EntryStyle { placeholder: "Select or drop video file...", ..Default::default() },
-                );
-            });
-            place(ui, cell(r, 480.0, 140.0), |ui| {
-                if button(ui, egui::vec2(140.0, h), "Open Modal", ButtonKind::Accent).clicked() {
-                    self.dialog = Some(Dialog::new(
-                        Kind::Prompt,
-                        "Save Preset",
-                        "Enter a preset name (e.g. group/name):",
-                        (),
-                    ));
-                }
-            });
-            place(ui, cell(r, 630.0, 140.0), |ui| {
-                let _ = button(ui, egui::vec2(140.0, h), "Secondary", ButtonKind::Secondary);
-            });
-
-            ui.add_space(6.0);
-            let r = row(ui, h);
-            place(ui, cell(r, 16.0, 100.0), |ui| label(ui, "Disabled:"));
-            place(ui, cell(r, 120.0, 120.0), |ui| {
-                ui::widgets::entry(
-                    ui,
-                    "preview_disabled",
-                    egui::vec2(120.0, h),
-                    &mut self.entry_disabled,
-                    EntryStyle { centered: true, disabled: true, ..Default::default() },
-                );
-            });
-            place(ui, cell(r, 260.0, 90.0), |ui| {
-                let _ = button(ui, egui::vec2(90.0, h), "Cancel", ButtonKind::Red);
-            });
-            place(ui, cell(r, 360.0, 90.0), |ui| {
-                let _ = button(ui, egui::vec2(90.0, h), "Resume", ButtonKind::Orange);
-            });
-            place(ui, cell(r, 460.0, 90.0), |ui| {
-                let _ = button(ui, egui::vec2(90.0, h), "Disabled", ButtonKind::Disabled);
-            });
-            place(ui, cell(r, 560.0, 28.0), |ui| {
-                let _ = cross_button(ui, egui::vec2(28.0, h), ButtonKind::Red);
-            });
-
-            ui.add_space(6.0);
-            let r = row(ui, h);
-            place(ui, cell(r, 16.0, 220.0), |ui| {
-                checkbox(ui, &mut self.icq, "Intelligent Constant Quality");
-            });
-            place(ui, cell(r, 250.0, 140.0), |ui| {
-                checkbox_enabled(ui, &mut self.disabled_chk, "Disabled (VP9)", false);
-            });
-            for (i, (val, text)) in
-                [("hevc", "HEVC"), ("h264", "H.264"), ("av1", "AV1"), ("vp9", "VP9")]
-                    .into_iter()
-                    .enumerate()
-            {
-                place(ui, cell(r, 410.0 + i as f32 * 90.0, 85.0), |ui| {
-                    radio_value(ui, &mut self.codec, val, text);
-                });
-            }
-
-            ui.add_space(6.0);
-            let r = row(ui, h);
-            place(ui, cell(r, 16.0, 260.0), |ui| {
-                text_checkbox(ui, &mut self.section_open, "Additional Options");
-            });
-
-            if self.section_open {
-                ui.add_space(4.0);
-                let frame = section_frame(ui, 16.0, 754.0, 140.0);
-                place(ui, sub_rect(frame, 12.0, 12.0, 680.0, 30.0), |ui| {
-                    trim_slider(ui, egui::vec2(680.0, 30.0), &mut self.trim_start, &mut self.trim_end);
-                });
-                place(ui, sub_rect(frame, 704.0, 12.0, 30.0, 30.0), |ui| {
-                    if reset_button(ui, egui::vec2(30.0, 30.0)).clicked() {
-                        self.trim_start = 0.0;
-                        self.trim_end = 1.0;
-                    }
-                });
-                place(ui, sub_rect(frame, 12.0, 56.0, 160.0, h), |ui| {
-                    option_menu(
-                        ui,
-                        "preset_opt",
-                        160.0,
-                        &mut self.preset,
-                        &["auto", "veryslow", "slower", "slow", "medium", "fast", "faster", "veryfast"],
-                        true,
-                    );
-                });
-                place(ui, sub_rect(frame, 190.0, 56.0, 220.0, h), |ui| {
-                    preset_menu(ui, "custom_preset", 220.0, &mut self.preset_id, &self.presets, true);
-                });
-                place(ui, sub_rect(frame, 12.0, 102.0, 722.0, 12.0), |ui| {
-                    progress_bar(ui, 722.0, 0.65);
-                });
-            }
-
-            ui.add_space(10.0);
-            let r = row(ui, dimensions::BIG_BUTTON_HEIGHT);
-            place(ui, cell(r, 16.0, 754.0), |ui| {
-                let _ = bold_button(
-                    ui,
-                    egui::vec2(754.0, dimensions::BIG_BUTTON_HEIGHT),
-                    "Convert",
-                    ButtonKind::Accent,
-                );
-            });
-
-            if let Some(dialog) = &mut self.dialog
-                && let Some(outcome) = dialog.show(ui)
-            {
-                if let Outcome::Accepted(text) = outcome
-                    && !text.is_empty()
-                {
-                    self.entry_active = text;
-                }
-                self.dialog = None;
-            }
-        });
-
-        file_drag_drop_overlay(ui.ctx(), "Drop media file here");
-    }
-}
-
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let scaling = win32::display_scaling();
+    #[cfg(not(windows))]
+    let scaling = 100.0;
+    let (height, min_height, max_height) = app::height_limits(scaling);
+
     let native_options = eframe::NativeOptions {
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             // With vsync, every repaint blocks in present() for up to a frame. eframe
@@ -285,7 +86,13 @@ fn main() -> eframe::Result<()> {
             ..Default::default()
         },
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 700.0])
+            // Fixed width, resizable height within limits that shrink at higher
+            // display scaling. Maximizing would ignore the size limits and stretch the
+            // window over the whole work area, so there is no maximize button (this also
+            // turns off maximize on title bar double-click and Win+Up).
+            .with_inner_size([820.0, height])
+            .with_min_inner_size([820.0, min_height])
+            .with_max_inner_size([820.0, max_height])
             .with_maximize_button(false)
             .with_title(WINDOW_TITLE)
             .with_icon(window_icon()),
@@ -296,10 +103,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "QuickFFSync",
         native_options,
-        Box::new(|cc| {
-            ui::theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(QuickFfsyncApp::default()))
-        }),
+        Box::new(|cc| Ok(Box::new(QuickFfsyncApp::new(cc)))),
     )
 }
 
