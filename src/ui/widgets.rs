@@ -12,31 +12,7 @@ use eframe::egui::{
     vec2,
 };
 use super::theme::{colors, dimensions};
-
-// ---------------------------------------------------------------------------
-// Preset item model (moved/re-exported by config::presets in Phase 2)
-// ---------------------------------------------------------------------------
-
-/// A custom preset item displayed in [`preset_menu`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresetItem {
-    /// Relative identifier used for loading/saving, e.g. `"vfx/old_crt_tv"`.
-    pub id: String,
-    /// Category / folder name, e.g. `"vfx"` (or empty for root presets).
-    pub group: String,
-    /// Preset name without folder prefix, e.g. `"old_crt_tv"`.
-    pub name: String,
-}
-
-impl PresetItem {
-    pub fn display_label(&self) -> String {
-        if self.group.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}/{}", self.group, self.name)
-        }
-    }
-}
+pub use crate::config::presets::PresetItem;
 
 // ---------------------------------------------------------------------------
 // Layout helpers

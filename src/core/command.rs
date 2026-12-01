@@ -1,0 +1,915 @@
+//! FFmpeg argument builder and the parsing / quoting used by the editable command
+//! preview (custom command mode).
+
+use std::path::{Path, PathBuf};
+use crate::config::settings::{Settings, VideoCodec};
+use crate::core::streams::{Stream, Streams};
+
+/// Inputs to the builder besides the persisted settings.
+pub struct Job<'a> {
+    pub ffmpeg: &'a str,
+    pub input: &'a str,
+    pub output: &'a str,
+    /// The "Additional Options (Trimming)" section is expanded. In precise-trim mode
+    /// its FF options only apply while it is, and `-pix_fmt:v` hwaccel output format
+    /// overrides are only checked while it is.
+    pub additional_enabled: bool,
+    /// The input's streams from ffprobe; `None` maps every stream by type.
+    pub streams: Option<&'a Streams>,
+}
+
+/// Splits `-ss X` / `-to X` out of the additional options (fast seek before `-i`).
+fn split_trim(options: &str) -> (Vec<String>, Vec<String>) {
+    let parts: Vec<&str> = options.split_whitespace().collect();
+    let (mut trim, mut other) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < parts.len() {
+        if matches!(parts[i], "-ss" | "-to") && i + 1 < parts.len() {
+            trim.extend([parts[i].to_owned(), parts[i + 1].to_owned()]);
+            i += 2;
+        } else {
+            other.push(parts[i].to_owned());
+            i += 1;
+        }
+    }
+    (trim, other)
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split_whitespace().map(str::to_owned).collect()
+}
+
+fn extend(cmd: &mut Vec<String>, args: &[&str]) {
+    cmd.extend(args.iter().map(|a| (*a).to_owned()));
+}
+
+fn is_mkv(output: &str) -> bool {
+    Path::new(output)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+}
+
+fn has_sub_codec(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-c:s" || a == "-scodec")
+}
+
+/// Stream mapping + `mov_text` subtitles for non-MKV outputs. Returns the output
+/// video stream to encode while the other video streams are copied, or `None`
+/// when the input has a single video stream.
+///
+/// Without the input's `streams` every stream of each type is mapped. With them a
+/// file with at most one video and one audio stream and no subtitles gets no
+/// mapping at all (ffmpeg's default selection takes both), picture-based
+/// subtitles are left out of non-MKV outputs and cover art out of MKV outputs
+/// (where it would become extra video tracks).
+fn append_mapping(cmd: &mut Vec<String>, output: &str, other: &[String], streams: Option<&Streams>) -> Option<usize> {
+    let mkv = is_mkv(output);
+    let user_maps = other.iter().any(|a| a == "-map");
+    let Some(streams) = streams else {
+        if !user_maps {
+            if mkv {
+                extend(cmd, &["-map", "0", "-ignore_unknown"]);
+            } else {
+                extend(cmd, &[
+                    "-map", "0:v?", "-map", "0:a?", "-map", "0:s?",
+                    "-map_metadata", "0", "-map_chapters", "0", "-ignore_unknown",
+                ]);
+            }
+        }
+        if !mkv && !has_sub_codec(other) && !has_sub_codec(cmd) {
+            extend(cmd, &["-c:s", "mov_text"]);
+        }
+        return Some(0);
+    };
+
+    let sub_codec = has_sub_codec(other);
+    let subtitles: Vec<&Stream> =
+        streams.subtitle.iter().filter(|s| mkv || sub_codec || user_maps || !s.is_bitmap_subtitle()).collect();
+    let drop_pictures = mkv && !user_maps && !streams.pictures.is_empty();
+    let videos = streams.video.len() + if drop_pictures { 0 } else { streams.pictures.len() };
+    if !user_maps && (videos > 1 || streams.audio.len() > 1 || !subtitles.is_empty() || drop_pictures) {
+        if mkv {
+            extend(cmd, &["-map", "0"]);
+            if drop_pictures {
+                for picture in &streams.pictures {
+                    extend(cmd, &["-map", &format!("-{}", picture.map_code)]);
+                }
+            }
+            extend(cmd, &["-ignore_unknown"]);
+        } else {
+            if videos > 0 {
+                extend(cmd, &["-map", "0:v"]);
+            }
+            if !streams.audio.is_empty() {
+                extend(cmd, &["-map", "0:a"]);
+            }
+            if subtitles.len() == streams.subtitle.len() {
+                if !subtitles.is_empty() {
+                    extend(cmd, &["-map", "0:s"]);
+                }
+            } else {
+                for s in &subtitles {
+                    extend(cmd, &["-map", &s.map_code]);
+                }
+            }
+        }
+    }
+    // MKV keeps subtitles as they are, unless one of them cannot be stored in it
+    // (ffmpeg then converts them to its default, ASS)
+    if !sub_codec && !subtitles.is_empty() {
+        if !mkv {
+            extend(cmd, &["-c:s", "mov_text"]);
+        } else if !streams.subtitle.iter().any(|s| matches!(s.codec(), "mov_text" | "dvb_teletext")) {
+            extend(cmd, &["-c:s", "copy"]);
+        }
+    }
+    // Every video stream keeps its input order in the output, unless the user maps
+    // streams themselves or cover art before the main video is left out
+    match (videos > 1, user_maps || drop_pictures) {
+        (false, _) => None,
+        (true, true) => Some(0),
+        (true, false) => Some(streams.video.first().map_or(0, Stream::type_index)),
+    }
+}
+
+/// Fonts and other attachments for MKV outputs when the user maps streams, so
+/// selected ASS subtitles keep their fonts. Skipped when the maps already cover
+/// attachments (`-map 0`, `-map 0:t...`, `-map -0:t...`).
+fn append_attachments(cmd: &mut Vec<String>, output: &str, other: &[String]) {
+    let maps: Vec<&str> = other.windows(2).filter(|w| w[0] == "-map").map(|w| w[1].as_str()).collect();
+    let covers_attachments = |map: &&str| {
+        let map = map.trim_start_matches('-').trim_end_matches('?');
+        map == "0" || map.starts_with("0:t")
+    };
+    if is_mkv(output) && !maps.is_empty() && !maps.iter().any(covers_attachments) {
+        extend(cmd, &["-map", "0:t?"]);
+    }
+}
+
+pub fn append_audio(cmd: &mut Vec<String>, s: &Settings) -> Result<(), String> {
+    match s.audio_option.as_str() {
+        "disable" => extend(cmd, &["-an"]),
+        "copy" => extend(cmd, &["-c:a", "copy"]),
+        "aac_96k" => extend(cmd, &["-c:a", "aac", "-b:a", "96k"]),
+        "aac_160k" => extend(cmd, &["-c:a", "aac", "-b:a", "160k"]),
+        "aac_256k" => extend(cmd, &["-c:a", "aac", "-b:a", "256k"]),
+        "opus_96k" => extend(cmd, &["-c:a", "libopus", "-b:a", "96k"]),
+        "opus_160k" => extend(cmd, &["-c:a", "libopus", "-b:a", "160k"]),
+        "opus_256k" => extend(cmd, &["-c:a", "libopus", "-b:a", "256k"]),
+        "mp3_320k" => extend(cmd, &["-c:a", "libmp3lame", "-b:a", "320k"]),
+        "flac" => extend(cmd, &["-c:a", "flac"]),
+        "alac" => extend(cmd, &["-c:a", "alac"]),
+        // 16-bit PCM track (a WAV-style stream inside the video container)
+        "wav" => extend(cmd, &["-c:a", "pcm_s16le"]),
+        "custom" => {
+            let kbps: i64 = s
+                .custom_abitrate
+                .trim()
+                .parse()
+                .map_err(|_| "Custom audio bitrate must be a number.".to_owned())?;
+            cmd.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+        }
+        // Unknown values (hand-edited presets) add nothing
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `_build_ffmpeg_command(preview=False)` for the GUI settings (QSV).
+pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
+    if job.ffmpeg.is_empty() {
+        return Err("FFmpeg path is not specified".into());
+    }
+    if job.output.is_empty() {
+        return Err("Please set an output file".into());
+    }
+    if job.input.is_empty() {
+        return Err("Please fill in all main fields.".into());
+    }
+    let (input, output) = (job.input, job.output);
+    let mut cmd = vec![job.ffmpeg.to_owned(), "-hide_banner".to_owned()];
+    let add_opts = s.additional_options.trim();
+
+    if s.trim_streamcopy {
+        let (trim, other) = if s.precise_trim { (Vec::new(), words(add_opts)) } else { split_trim(add_opts) };
+        cmd.extend(trim);
+        extend(&mut cmd, &["-y", "-i", input]);
+        append_mapping(&mut cmd, output, &other, job.streams);
+        append_attachments(&mut cmd, output, &other);
+        cmd.extend(other);
+        extend(&mut cmd, &["-c:v", "copy"]);
+        append_audio(&mut cmd, s)?;
+        cmd.push(output.to_owned());
+        return Ok(cmd);
+    }
+
+    let mut hwaccel_output_format = s.encoder_hwaccel.as_str();
+    let mut has_video_filters = false;
+
+    let mut vf = Vec::new();
+    let fps = if s.fps_option == "custom" {
+        if s.custom_fps.is_empty() {
+            return Err("Please specify custom FPS.".into());
+        }
+        s.custom_fps.as_str()
+    } else {
+        s.fps_option.as_str()
+    };
+    if fps != "source" {
+        vf.push(format!("fps={fps}"));
+        has_video_filters = true;
+    }
+    let width = if s.video_format_option == "custom" {
+        if s.custom_video_width.is_empty() {
+            return Err("Please specify custom video width.".into());
+        }
+        s.custom_video_width.as_str()
+    } else {
+        s.video_format_option.as_str()
+    };
+    if width != "source" {
+        vf.push(format!("scale={width}:-2:flags={}", s.interpolation_algo));
+        has_video_filters = true;
+    }
+    let extra_vf = s.additional_filter_options.trim();
+    if !extra_vf.is_empty() {
+        vf.push(extra_vf.to_owned());
+        has_video_filters = true;
+    }
+
+    if job.additional_enabled && !add_opts.is_empty() {
+        let tokens: Vec<&str> = add_opts.split_whitespace().collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            if *tok == "-pix_fmt:v" {
+                has_video_filters = true;
+                match tokens.get(i + 1).copied() {
+                    Some("nv12") => hwaccel_output_format = "nv12",
+                    Some("p010le") => hwaccel_output_format = "p010le",
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_video_filters && hwaccel_output_format == "qsv" {
+        hwaccel_output_format = "nv12";
+    }
+
+    let (trim, other) = if !s.precise_trim {
+        split_trim(add_opts)
+    } else if job.additional_enabled {
+        (Vec::new(), words(add_opts))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    cmd.extend(trim);
+
+    if s.encoder_hwaccel != "auto" {
+        extend(&mut cmd, &["-hwaccel:v", &s.encoder_hwaccel, "-hwaccel_output_format:v", hwaccel_output_format]);
+    }
+    extend(&mut cmd, &["-extra_hw_frames", "16"]);
+    if s.encoder_threads != "auto" {
+        extend(&mut cmd, &["-threads", &s.encoder_threads]);
+    }
+    extend(&mut cmd, &["-y", "-i", input]);
+    let encoded_video = append_mapping(&mut cmd, output, &other, job.streams);
+
+    let codec = s.codec;
+    // VP9 QSV does not support ICQ; always use VBR/CBR bitrate mode instead
+    let icq_active = s.icq_mode && codec != VideoCodec::Vp9;
+    let quality = s.global_quality_level.trim();
+    let bitrate = s.bitrate.trim();
+    let mut rate = Vec::new();
+    if icq_active {
+        match quality.parse::<i64>() {
+            Ok(0..=51) => {}
+            _ => return Err("Quality level must be a number between 0 and 51".into()),
+        }
+        rate.extend(["-global_quality:v".into(), quality.to_owned()]);
+    } else {
+        let kbps = bitrate
+            .parse::<i64>()
+            .map_err(|_| "Video bitrate must be a number.".to_owned())?;
+        let (maxrate, bufsize) = if s.encoder_rc == "cbr" {
+            kbps.checked_mul(2).map(|buf| (kbps, buf))
+        } else {
+            kbps.checked_mul(12)
+                .and_then(|v| v.checked_add(9))
+                .map(|v| v.div_euclid(10))
+                .and_then(|maxrate| Some((maxrate, maxrate.checked_mul(2)?)))
+        }
+        .ok_or_else(|| "Video bitrate must be a number.".to_owned())?;
+        rate.extend([
+            "-rc:v".into(), s.encoder_rc.clone(),
+            "-b:v".into(), format!("{bitrate}k"),
+            "-maxrate:v".into(), format!("{maxrate}k"),
+            "-bufsize:v".into(), format!("{bufsize}k"),
+        ]);
+    }
+
+    if !vf.is_empty() && !other.iter().any(|a| a == "-filter_complex") {
+        extend(&mut cmd, &["-vf", &vf.join(",")]);
+    }
+    if s.fps_mode != "auto" {
+        extend(&mut cmd, &["-fps_mode", &s.fps_mode]);
+    }
+
+    match encoded_video {
+        Some(n) => extend(&mut cmd, &["-c:v", "copy", &format!("-c:v:{n}"), codec.encoder()]),
+        None => extend(&mut cmd, &["-c:v", codec.encoder()]),
+    }
+    let opt = |cmd: &mut Vec<String>, flag: &str, value: &str| {
+        if value != "auto" {
+            extend(cmd, &[flag, value]);
+        }
+    };
+    let h264_or_hevc = matches!(codec, VideoCodec::Hevc | VideoCodec::H264);
+    opt(&mut cmd, "-async_depth:v", &s.encoder_async_depth);
+    opt(&mut cmd, "-preset:v", &s.encoder_preset);
+    if h264_or_hevc {
+        opt(&mut cmd, "-scenario:v", &s.encoder_scenario);
+    }
+    opt(&mut cmd, "-profile:v", &s.encoder_profile);
+    if s.encoder_rdo && h264_or_hevc {
+        extend(&mut cmd, &["-rdo:v", "1"]);
+    }
+    if s.encoder_mbbrc && h264_or_hevc {
+        extend(&mut cmd, &["-mbbrc:v", "1"]);
+    }
+    if s.encoder_extbrc && codec != VideoCodec::Vp9 {
+        extend(&mut cmd, &["-extbrc:v", "1"]);
+    }
+    if s.encoder_extbrc && s.encoder_look_ahead_depth != "auto" && codec != VideoCodec::Vp9 {
+        extend(&mut cmd, &["-look_ahead_depth:v", &s.encoder_look_ahead_depth]);
+    }
+    if codec == VideoCodec::Hevc {
+        opt(&mut cmd, "-tier:v", &s.encoder_tier);
+    }
+    cmd.extend(rate);
+    append_attachments(&mut cmd, output, &other);
+    cmd.extend(other);
+
+    let extra_af = s.additional_audio_filter_options.trim();
+    if !extra_af.is_empty() {
+        extend(&mut cmd, &["-af", extra_af]);
+    }
+    append_audio(&mut cmd, s)?;
+    cmd.push(output.to_owned());
+
+    // With several video streams, aim encoder options at the encoded one only, so
+    // copied streams such as cover art are left alone.
+    const VIDEO_OPTIONS: &[&str] = &[
+        "-preset:v", "-profile:v", "-level:v", "-tier:v",
+        "-async_depth:v", "-scenario:v", "-rdo:v", "-mbbrc:v", "-extbrc:v",
+        "-look_ahead_depth:v", "-global_quality:v",
+        "-rc:v", "-b:v", "-maxrate:v", "-bufsize:v",
+    ];
+    if let Some(n) = encoded_video {
+        let suffix = format!(":{n}");
+        for arg in &mut cmd {
+            if VIDEO_OPTIONS.contains(&arg.as_str()) {
+                arg.push_str(&suffix);
+            }
+        }
+    }
+    Ok(cmd)
+}
+
+/// The command shown in the preview: a custom command gets the current input and
+/// output swapped in (`_build_ffmpeg_command(preview=True)`).
+pub fn preview(custom: Option<&[String]>, s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
+    let Some(custom) = custom else { return build(s, job) };
+    let mut cmd = custom.to_vec();
+    if let Some(i) = cmd.iter().position(|a| a == "-i")
+        && i + 1 < cmd.len()
+    {
+        cmd[i + 1] = job.input.to_owned();
+    }
+    if let Some(last) = cmd.last_mut() {
+        *last = job.output.to_owned();
+    }
+    Ok(cmd)
+}
+
+/// The commands behind "Play 10s Preview": 10 seconds from the middle of the input are stream-copied to `clip`, which is then encoded to
+/// `encoded` with the current settings (or custom command) minus any trimming.
+pub struct PreviewClip {
+    pub copy: Vec<String>,
+    pub encode: Vec<String>,
+    pub clip: PathBuf,
+    pub encoded: PathBuf,
+}
+
+pub const PREVIEW_SECONDS: f64 = 10.0;
+
+pub fn preview_clip(
+    custom: Option<&[String]>,
+    s: &Settings,
+    job: &Job<'_>,
+    duration: f64,
+    temp_dir: &Path,
+) -> Result<PreviewClip, String> {
+    let input = Path::new(job.input);
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    let input_ext = ext(input).unwrap_or_else(|| ".mp4".to_owned());
+    let output_ext = ext(Path::new(job.output)).unwrap_or_else(|| input_ext.clone());
+    let clip = temp_dir.join(format!("{stem}_streamcopy10s{input_ext}"));
+    let encoded = temp_dir.join(format!("{stem}_encoded10s{output_ext}"));
+    let (clip_str, encoded_str) = (clip.to_string_lossy(), encoded.to_string_lossy());
+
+    let mid = ((duration - PREVIEW_SECONDS) / 2.0).max(0.0).to_string();
+    let copy = [
+        job.ffmpeg, "-ss", &mid, "-i", job.input, "-map", "0", "-ignore_unknown",
+        "-t", "10", "-c", "copy", "-y", &clip_str,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+
+    let clip_job = Job { input: &clip_str, output: &encoded_str, ..*job };
+    let mut encode = without_trim(preview(custom, s, &clip_job)?);
+    // A custom command keeps every stream of the clip unless it maps streams itself
+    if custom.is_some()
+        && !s.additional_options.contains("-map")
+        && let Some(i) = encode.iter().position(|a| a == "-i")
+        && encode.get(i + 2).is_some_and(|a| a != "-map")
+    {
+        encode.splice(i + 2..i + 2, ["-map", "0", "-ignore_unknown"].map(str::to_owned));
+    }
+    Ok(PreviewClip { copy, encode, clip, encoded })
+}
+
+/// Drops `-ss X` / `-to X` pairs.
+fn without_trim(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "-ss" || arg == "-to" {
+            args.next();
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
+
+/// Joins arguments for display, quoting the ones with spaces so the text can be
+/// split back losslessly by [`split`].
+pub fn join(args: &[String]) -> String {
+    args.iter()
+        .map(|a| if a.is_empty() || a.contains(char::is_whitespace) { format!("\"{a}\"") } else { a.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_path(arg: &str) -> bool {
+    (arg.contains(':') && arg.contains('\\')) || arg.starts_with("\\\\")
+}
+
+/// Splits an edited command line. Double quotes group words and are removed. An
+/// unquoted Windows path that was split at its spaces is glued back together up to
+/// the next `-option`.
+pub fn split(text: &str) -> Vec<String> {
+    let mut args: Vec<(String, bool)> = Vec::new();
+    let (mut cur, mut quoted, mut in_quotes, mut started) = (String::new(), false, false, false);
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    args.push((std::mem::take(&mut cur), quoted));
+                }
+                (quoted, started) = (false, false);
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push((cur, quoted));
+    }
+
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let (arg, quoted) = &args[i];
+        let mut j = i + 1;
+        if !quoted && looks_like_path(arg) {
+            while j < args.len() && !args[j].1 && !args[j].0.starts_with('-') {
+                j += 1;
+            }
+        }
+        out.push(args[i..j].iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>().join(" "));
+        i = j;
+    }
+    out
+}
+
+/// Validates an edited command: an input after `-i` and an output file
+/// (the last argument that is not an option value).
+pub fn parse_custom(text: &str) -> Result<Vec<String>, String> {
+    let args = split(text);
+    if args.len() < 3 {
+        return Err("Command too short - not a valid FFmpeg command".into());
+    }
+    let input = args.iter().position(|a| a == "-i").and_then(|i| args.get(i + 1));
+    let mut output = None;
+    let mut skip_next = false;
+    for arg in &args[1..] {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if arg.starts_with('-') {
+            skip_next = true;
+        } else {
+            output = Some(arg);
+        }
+    }
+    if input.is_none() {
+        return Err("Missing input file (-i option)".into());
+    }
+    if output.is_none() {
+        return Err("Missing output file".into());
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job<'a>(output: &'a str) -> Job<'a> {
+        Job { ffmpeg: "ffmpeg.exe", input: "C:\\in put.mp4", output, additional_enabled: false, streams: None }
+    }
+
+    fn probed(lines: &[&str]) -> Streams {
+        crate::core::streams::parse(&lines.join("\n"))
+    }
+
+    const VIDEO: &str = "Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 25 fps";
+    const AUDIO: &str = "Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp";
+
+    #[test]
+    fn default_settings_build_the_default_qsv_command() {
+        let cmd = build(&Settings::default(), &job("out.mp4")).unwrap().join(" ");
+        assert_eq!(
+            cmd,
+            "ffmpeg.exe -hide_banner -extra_hw_frames 16 -threads 4 -y -i C:\\in put.mp4 \
+             -map 0:v? -map 0:a? -map 0:s? -map_metadata 0 -map_chapters 0 -ignore_unknown \
+             -c:s mov_text -c:v copy -c:v:0 hevc_qsv -preset:v:0 medium -profile:v:0 main \
+             -rdo:v:0 1 -extbrc:v:0 1 -look_ahead_depth:v:0 40 -global_quality:v:0 30 \
+             -c:a copy out.mp4"
+        );
+    }
+
+    #[test]
+    fn a_simple_input_gets_no_stream_mapping() {
+        let streams = probed(&[VIDEO, AUDIO]);
+        for output in ["out.mp4", "out.mkv"] {
+            let job = Job { streams: Some(&streams), ..job(output) };
+            assert_eq!(
+                build(&Settings::default(), &job).unwrap().join(" "),
+                format!(
+                    "ffmpeg.exe -hide_banner -extra_hw_frames 16 -threads 4 -y -i C:\\in put.mp4 \
+                     -c:v hevc_qsv -preset:v medium -profile:v main -rdo:v 1 -extbrc:v 1 \
+                     -look_ahead_depth:v 40 -global_quality:v 30 -c:a copy {output}"
+                )
+            );
+        }
+        let s = Settings { trim_streamcopy: true, ..Default::default() };
+        let cmd = build(&s, &Job { streams: Some(&probed(&[VIDEO])), ..job("o.mp4") }).unwrap().join(" ");
+        assert_eq!(cmd, "ffmpeg.exe -hide_banner -y -i C:\\in put.mp4 -c:v copy -c:a copy o.mp4");
+    }
+
+    #[test]
+    fn codec_matrix_hevc_h264_av1_vp9() {
+        let streams = probed(&[VIDEO, AUDIO]);
+
+        // HEVC: async_depth, scenario, tier, rdo, mbbrc, extbrc, look_ahead_depth, ICQ
+        let hevc = Settings {
+            codec: VideoCodec::Hevc,
+            encoder_async_depth: "2".into(),
+            encoder_scenario: "archive".into(),
+            encoder_tier: "high".into(),
+            encoder_rdo: true,
+            encoder_mbbrc: true,
+            encoder_extbrc: true,
+            encoder_look_ahead_depth: "40".into(),
+            ..Default::default()
+        };
+        let cmd = build(&hevc, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-c:v hevc_qsv -async_depth:v 2 -preset:v medium -scenario:v archive -profile:v main -rdo:v 1 -mbbrc:v 1 -extbrc:v 1 -look_ahead_depth:v 40 -tier:v high -global_quality:v 30"), "{cmd}");
+
+        // H.264: scenario, rdo, mbbrc, extbrc, look_ahead_depth, NO tier
+        let h264 = Settings {
+            codec: VideoCodec::H264,
+            encoder_profile: "high".into(),
+            encoder_scenario: "videoconference".into(),
+            encoder_tier: "high".into(),
+            encoder_mbbrc: true,
+            ..Default::default()
+        };
+        let cmd = build(&h264, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-c:v h264_qsv -preset:v medium -scenario:v videoconference -profile:v high -rdo:v 1 -mbbrc:v 1 -extbrc:v 1 -look_ahead_depth:v 40"), "{cmd}");
+        assert!(!cmd.contains("-tier:v"), "{cmd}");
+
+        // AV1: NO scenario, NO rdo, NO mbbrc, NO tier; keeps extbrc + look_ahead_depth
+        let av1 = Settings {
+            codec: VideoCodec::Av1,
+            encoder_profile: "main".into(),
+            encoder_scenario: "archive".into(),
+            encoder_tier: "high".into(),
+            encoder_rdo: true,
+            encoder_mbbrc: true,
+            encoder_extbrc: true,
+            encoder_look_ahead_depth: "40".into(),
+            ..Default::default()
+        };
+        let cmd = build(&av1, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-c:v av1_qsv -preset:v medium -profile:v main -extbrc:v 1 -look_ahead_depth:v 40 -global_quality:v 30"), "{cmd}");
+        assert!(!cmd.contains("-scenario:v") && !cmd.contains("-rdo:v") && !cmd.contains("-mbbrc:v") && !cmd.contains("-tier:v"), "{cmd}");
+
+        // VP9: forces bitrate mode even if icq_mode == true; NO scenario/rdo/mbbrc/extbrc/look_ahead_depth/tier
+        let vp9 = Settings {
+            codec: VideoCodec::Vp9,
+            icq_mode: true,
+            bitrate: "4500".into(),
+            encoder_profile: "profile0".into(),
+            encoder_scenario: "archive".into(),
+            encoder_tier: "high".into(),
+            encoder_rdo: true,
+            encoder_mbbrc: true,
+            encoder_extbrc: true,
+            encoder_look_ahead_depth: "40".into(),
+            ..Default::default()
+        };
+        let cmd = build(&vp9, &Job { streams: Some(&streams), ..job("o.webm") }).unwrap().join(" ");
+        assert!(cmd.contains("-c:v vp9_qsv -preset:v medium -profile:v profile0 -rc:v vbr -b:v 4500k -maxrate:v 5400k -bufsize:v 10800k"), "{cmd}");
+        assert!(!cmd.contains("-global_quality:v"), "VP9 must not emit ICQ flag: {cmd}");
+        assert!(!cmd.contains("-scenario:v") && !cmd.contains("-rdo:v") && !cmd.contains("-mbbrc:v") && !cmd.contains("-extbrc:v") && !cmd.contains("-look_ahead_depth:v") && !cmd.contains("-tier:v"), "{cmd}");
+    }
+
+    #[test]
+    fn extbrc_off_suppresses_look_ahead_depth() {
+        let streams = probed(&[VIDEO, AUDIO]);
+        let s = Settings {
+            encoder_extbrc: false,
+            encoder_look_ahead_depth: "40".into(),
+            ..Default::default()
+        };
+        let cmd = build(&s, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(!cmd.contains("-extbrc:v") && !cmd.contains("-look_ahead_depth:v"), "{cmd}");
+    }
+
+    #[test]
+    fn qsv_hwaccel_output_format_with_filters_and_pix_fmt() {
+        let streams = probed(&[VIDEO, AUDIO]);
+        // Plain QSV without filters stays `-hwaccel_output_format:v qsv`
+        let plain = Settings { encoder_hwaccel: "qsv".into(), ..Default::default() };
+        let cmd = build(&plain, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-hwaccel:v qsv -hwaccel_output_format:v qsv -extra_hw_frames 16"), "{cmd}");
+
+        // Video filter switches `qsv` output format to `nv12`
+        let scaled = Settings {
+            encoder_hwaccel: "qsv".into(),
+            video_format_option: "1280".into(),
+            ..Default::default()
+        };
+        let cmd = build(&scaled, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-hwaccel:v qsv -hwaccel_output_format:v nv12 -extra_hw_frames 16"), "{cmd}");
+
+        // `-pix_fmt:v p010le` switches to `p010le` only when `additional_enabled` is true
+        let tenbit = Settings {
+            encoder_hwaccel: "qsv".into(),
+            additional_options: "-pix_fmt:v p010le".into(),
+            ..Default::default()
+        };
+        let cmd_disabled = build(&tenbit, &Job { additional_enabled: false, streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd_disabled.contains("-hwaccel_output_format:v qsv"), "{cmd_disabled}");
+        let cmd_enabled = build(&tenbit, &Job { additional_enabled: true, streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd_enabled.contains("-hwaccel_output_format:v p010le"), "{cmd_enabled}");
+
+        // `-pix_fmt:v nv12` switches to `nv12`
+        let eightbit = Settings {
+            encoder_hwaccel: "qsv".into(),
+            additional_options: "-pix_fmt:v nv12".into(),
+            ..Default::default()
+        };
+        let cmd_8 = build(&eightbit, &Job { additional_enabled: true, streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd_8.contains("-hwaccel_output_format:v nv12"), "{cmd_8}");
+    }
+
+    #[test]
+    fn mapping_follows_the_probed_streams() {
+        let streams = probed(&[
+            "Stream #0:0: Video: mjpeg (Baseline), yuvj420p, 600x600 (attached pic)",
+            "Stream #0:1: Video: h264 (High), yuv420p, 1920x1080, 25 fps",
+            "Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo",
+            "Stream #0:3(jpn): Audio: opus, 48000 Hz, 5.1",
+            "Stream #0:4(eng): Subtitle: subrip (srt)",
+            "Stream #0:5(eng): Subtitle: hdmv_pgs_subtitle (pgssub), 1920x1080",
+        ]);
+        let cmd = build(&Settings::default(), &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(
+            cmd.contains("-i C:\\in put.mp4 -map 0:v -map 0:a -map 0:s:0 -c:s mov_text -c:v copy -c:v:1 hevc_qsv -preset:v:1 medium"),
+            "the cover art is copied and the picture subtitle left out: {cmd}"
+        );
+        assert!(cmd.ends_with("-global_quality:v:1 30 -c:a copy o.mp4"), "{cmd}");
+
+        let cmd = build(&Settings::default(), &Job { streams: Some(&streams), ..job("o.mkv") }).unwrap().join(" ");
+        assert!(
+            cmd.contains("-i C:\\in put.mp4 -map 0 -map -0:v:0 -ignore_unknown -c:s copy -c:v hevc_qsv -preset:v medium"),
+            "MKV leaves the cover art out: {cmd}"
+        );
+        assert!(!cmd.contains("mov_text"));
+        let covers_last = probed(&[
+            VIDEO,
+            AUDIO,
+            "Stream #0:2: Video: mjpeg (Baseline), yuvj420p, 500x750 (attached pic)",
+            "Stream #0:3: Video: mjpeg (Baseline), yuvj420p, 600x263 (attached pic)",
+        ]);
+        let cmd = build(&Settings::default(), &Job { streams: Some(&covers_last), ..job("o.mkv") }).unwrap().join(" ");
+        assert!(cmd.contains("-y -i C:\\in put.mp4 -map 0 -map -0:v:1 -map -0:v:2 -ignore_unknown -c:v hevc_qsv"), "{cmd}");
+        let cmd = build(&Settings::default(), &Job { streams: Some(&covers_last), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-map 0:v -map 0:a -c:v copy -c:v:0 hevc_qsv"), "MP4 keeps them: {cmd}");
+        // MKV cannot store mov_text: ffmpeg's conversion to ASS stays
+        let mp4_subs = probed(&[VIDEO, AUDIO, "Stream #0:2(eng): Subtitle: mov_text (tx3g / 0x67337874)"]);
+        let cmd = build(&Settings::default(), &Job { streams: Some(&mp4_subs), ..job("o.mkv") }).unwrap().join(" ");
+        assert!(cmd.contains("-map 0 -ignore_unknown -c:v hevc_qsv"), "{cmd}");
+
+        // User maps replace the mapping; the first output video stream is encoded
+        let s = Settings { additional_options: "-map 0:v:1 -map 0:a:1".into(), ..Default::default() };
+        let cmd = build(&s, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-y -i C:\\in put.mp4 -c:s mov_text -c:v copy -c:v:0 hevc_qsv"), "{cmd}");
+        assert!(cmd.contains("-map 0:v:1 -map 0:a:1 -c:a copy o.mp4"), "{cmd}");
+
+        // Two audio streams alone need the mapping too; text subtitles are all mapped
+        let streams = probed(&[VIDEO, AUDIO, "Stream #0:2: Audio: ac3, 48000 Hz, 5.1", "Stream #0:3: Subtitle: ass"]);
+        let cmd = build(&Settings::default(), &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd.contains("-map 0:v -map 0:a -map 0:s -c:s mov_text -c:v hevc_qsv -preset:v medium"), "{cmd}");
+    }
+
+    #[test]
+    fn user_maps_keep_the_attachments_of_mkv_outputs() {
+        let with_options = |options: &str, output: &str, streamcopy: bool| {
+            let s = Settings { additional_options: options.into(), trim_streamcopy: streamcopy, ..Default::default() };
+            build(&s, &job(output)).unwrap().join(" ")
+        };
+        let selection = "-ignore_unknown -map 0:v:0 -map 0:a:1 -map 0:s:0";
+        let cmd = with_options(selection, "o.mkv", false);
+        assert!(cmd.contains("-global_quality:v:0 30 -map 0:t? -ignore_unknown -map 0:v:0 -map 0:a:1 -map 0:s:0 -c:a copy o.mkv"), "{cmd}");
+        let cmd = with_options(selection, "o.mkv", true);
+        assert!(cmd.contains("-y -i C:\\in put.mp4 -map 0:t? -ignore_unknown -map 0:v:0"), "{cmd}");
+
+        assert!(!with_options(selection, "o.mp4", false).contains("0:t"), "MP4 cannot store attachments");
+        assert!(!with_options("-ac 2", "o.mkv", false).contains("0:t?"), "the default mapping has them");
+        for covered in ["-map 0", "-map 0:v -map 0:t", "-map 0:v -map -0:t:1", "-map 0:a -map 0:t:0?"] {
+            assert!(!with_options(covered, "o.mkv", false).contains("0:t?"), "{covered}");
+        }
+    }
+
+    #[test]
+    fn bitrate_mode_cbr_vbr_trim_and_filters() {
+        let s = Settings {
+            codec: VideoCodec::H264,
+            icq_mode: false,
+            bitrate: "5000".into(),
+            encoder_rc: "vbr".into(),
+            encoder_hwaccel: "d3d11va".into(),
+            video_format_option: "1280".into(),
+            additional_options: "-ss 00:00:05 -to 00:00:10 -ac 2".into(),
+            additional_filter_options: "hflip".into(),
+            audio_option: "opus_96k".into(),
+            ..Default::default()
+        };
+        let cmd = build(&s, &job("out.mkv")).unwrap().join(" ");
+        assert!(cmd.starts_with("ffmpeg.exe -hide_banner -ss 00:00:05 -to 00:00:10 -hwaccel:v d3d11va -hwaccel_output_format:v d3d11va -extra_hw_frames 16"));
+        assert!(cmd.contains("-map 0 -ignore_unknown -vf scale=1280:-2:flags=bicubic,hflip"));
+        assert!(!cmd.contains("mov_text"));
+        assert!(cmd.contains("-rc:v:0 vbr -b:v:0 5000k -maxrate:v:0 6000k -bufsize:v:0 12000k -ac 2"));
+        assert!(cmd.ends_with("-c:a libopus -b:a 96k out.mkv"));
+
+        let cbr = Settings { encoder_rc: "cbr".into(), ..s };
+        let cmd_cbr = build(&cbr, &job("out.mkv")).unwrap().join(" ");
+        assert!(cmd_cbr.contains("-rc:v:0 cbr -b:v:0 5000k -maxrate:v:0 5000k -bufsize:v:0 10000k"), "{cmd_cbr}");
+    }
+
+    #[test]
+    fn streamcopy_and_errors() {
+        let s = Settings {
+            trim_streamcopy: true,
+            additional_options: "-ss 1 -to 2".into(),
+            ..Default::default()
+        };
+        let cmd = build(&s, &job("o.mp4")).unwrap().join(" ");
+        assert!(cmd.starts_with("ffmpeg.exe -hide_banner -ss 1 -to 2 -y -i"));
+        assert!(cmd.ends_with("-c:s mov_text -c:v copy -c:a copy o.mp4"));
+
+        let s_disabled = Settings {
+            trim_streamcopy: true,
+            audio_option: "disable".into(),
+            additional_options: "-ss 1 -to 2".into(),
+            ..Default::default()
+        };
+        let cmd_disabled = build(&s_disabled, &job("o.mp4")).unwrap().join(" ");
+        assert!(cmd_disabled.ends_with("-c:s mov_text -c:v copy -an o.mp4"));
+
+        let s = Settings { global_quality_level: "60".into(), ..Default::default() };
+        assert!(build(&s, &job("o.mp4")).is_err());
+        assert!(build(&Settings::default(), &job("")).is_err());
+    }
+
+    #[test]
+    fn huge_bitrate_is_rejected_not_overflowed() {
+        let rate = |bitrate: &str| {
+            let s = Settings { icq_mode: false, bitrate: bitrate.into(), ..Default::default() };
+            build(&s, &job("o.mp4")).map(|cmd| cmd.join(" "))
+        };
+        let max_ok = (i64::MAX - 9) / 12;
+        let cmd = rate(&max_ok.to_string()).unwrap();
+        let maxrate = (max_ok * 12 + 9) / 10;
+        assert!(cmd.contains(&format!("-maxrate:v:0 {maxrate}k -bufsize:v:0 {}k", maxrate * 2)), "{cmd}");
+        for bad in [(max_ok + 1).to_string(), "999999999999999999".into(), i64::MAX.to_string(), "1".repeat(30)] {
+            assert_eq!(rate(&bad).unwrap_err(), "Video bitrate must be a number.", "{bad}");
+        }
+    }
+
+    #[test]
+    fn audio_options_known_values_only() {
+        let audio = |opt: &str| {
+            let s = Settings { audio_option: opt.into(), custom_abitrate: "128".into(), ..Default::default() };
+            let mut cmd = Vec::new();
+            append_audio(&mut cmd, &s).map(|()| cmd.join(" "))
+        };
+        assert_eq!(audio("disable").unwrap(), "-an");
+        assert_eq!(audio("copy").unwrap(), "-c:a copy");
+        assert_eq!(audio("aac_96k").unwrap(), "-c:a aac -b:a 96k");
+        assert_eq!(audio("aac_160k").unwrap(), "-c:a aac -b:a 160k");
+        assert_eq!(audio("aac_256k").unwrap(), "-c:a aac -b:a 256k");
+        assert_eq!(audio("opus_96k").unwrap(), "-c:a libopus -b:a 96k");
+        assert_eq!(audio("opus_160k").unwrap(), "-c:a libopus -b:a 160k");
+        assert_eq!(audio("opus_256k").unwrap(), "-c:a libopus -b:a 256k");
+        assert_eq!(audio("mp3_320k").unwrap(), "-c:a libmp3lame -b:a 320k");
+        assert_eq!(audio("flac").unwrap(), "-c:a flac");
+        assert_eq!(audio("alac").unwrap(), "-c:a alac");
+        assert_eq!(audio("wav").unwrap(), "-c:a pcm_s16le");
+        assert_eq!(audio("custom").unwrap(), "-c:a aac -b:a 128k");
+        for unknown in ["mp3_128k", "x_y", "aac_128k", "", "AAC_96K", "FLAC", "pcm_s16le"] {
+            assert_eq!(audio(unknown).unwrap(), "", "{unknown}");
+        }
+    }
+
+    #[test]
+    fn split_handles_quotes_and_bare_paths() {
+        let args = split(r#"ffmpeg -i C:\My Videos\a b.mp4 -vf "scale=1280:-2" "D:\out dir\o.mp4""#);
+        assert_eq!(args, ["ffmpeg", "-i", r"C:\My Videos\a b.mp4", "-vf", "scale=1280:-2", r"D:\out dir\o.mp4"]);
+        assert_eq!(split(&join(&args)), args);
+        assert_eq!(split(r#"x -metadata title="a b" o"#), ["x", "-metadata", "title=a b", "o"]);
+    }
+
+    #[test]
+    fn custom_command_validation() {
+        assert!(parse_custom("ffmpeg -i in.mp4 out.mp4").is_ok());
+        assert_eq!(parse_custom("ffmpeg out.mp4 x").unwrap_err(), "Missing input file (-i option)");
+        assert_eq!(parse_custom("ffmpeg -i").unwrap_err(), "Command too short - not a valid FFmpeg command");
+        assert_eq!(parse_custom("ffmpeg -i in.mp4 -y").unwrap_err(), "Missing output file");
+    }
+
+    #[test]
+    fn preview_clip_cuts_the_middle_and_drops_trimming() {
+        let s = Settings { additional_options: "-ss 00:00:05 -to 00:00:20".into(), ..Default::default() };
+        let temp = Path::new(r"T:\tmp");
+        let clip = preview_clip(None, &s, &job("out.mkv"), 70.0, temp).unwrap();
+        assert_eq!(clip.clip, temp.join("in put_streamcopy10s.mp4"));
+        assert_eq!(clip.encoded, temp.join("in put_encoded10s.mkv"));
+        assert_eq!(
+            join(&clip.copy),
+            r#"ffmpeg.exe -ss 30 -i "C:\in put.mp4" -map 0 -ignore_unknown -t 10 -c copy -y "T:\tmp\in put_streamcopy10s.mp4""#
+        );
+        let encode = join(&clip.encode);
+        assert!(encode.starts_with(r#"ffmpeg.exe -hide_banner -extra_hw_frames 16 -threads 4 -y -i "T:\tmp\in put_streamcopy10s.mp4" -map 0 -ignore_unknown -c:v copy"#), "{encode}");
+        assert!(!encode.contains("-ss") && !encode.contains("-to"));
+        assert!(encode.ends_with(r#""T:\tmp\in put_encoded10s.mkv""#));
+
+        // A custom command gets the clip swapped in and `-map 0` after its input
+        let custom = split("ffmpeg -ss 1 -i a.mp4 -c:v hevc_qsv b.mp4");
+        let clip = preview_clip(Some(&custom), &Settings::default(), &job(""), 4.0, temp).unwrap();
+        assert_eq!(clip.copy[2], "0", "a clip shorter than 10 s starts at 0");
+        assert_eq!(
+            join(&clip.encode),
+            r#"ffmpeg -i "T:\tmp\in put_streamcopy10s.mp4" -map 0 -ignore_unknown -c:v hevc_qsv "T:\tmp\in put_encoded10s.mp4""#
+        );
+    }
+
+    #[test]
+    fn preview_swaps_input_and_output_of_a_custom_command() {
+        let custom = split("ffmpeg -i a.mp4 -c copy b.mp4");
+        let cmd = preview(Some(&custom), &Settings::default(), &job("new.mp4")).unwrap();
+        assert_eq!(join(&cmd), r#"ffmpeg -i "C:\in put.mp4" -c copy new.mp4"#);
+    }
+}

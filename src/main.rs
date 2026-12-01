@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[allow(dead_code)] // Wired into app.rs in Phase 3
+pub mod config;
+#[allow(dead_code)] // Wired into app.rs in Phase 3
+pub mod core;
 pub mod ui;
 
 use eframe::egui;
