@@ -7,7 +7,11 @@ use eframe::egui::{
 };
 
 mod batch;
+mod help;
 mod record;
+mod streams;
+mod thumbnail;
+mod vmaf;
 use crate::config::{
     presets,
     settings::{self, Settings, VideoCodec},
@@ -126,13 +130,6 @@ enum Action {
     StartBatch,
 }
 
-/// Help topics hooked for Phase 8 (`?` buttons in Additional Options).
-#[derive(Clone, Copy)]
-enum HelpTopic {
-    Encoder,
-    Filters,
-}
-
 /// The editable command preview (Output button).
 struct CommandWindow {
     text: String,
@@ -240,6 +237,13 @@ pub struct QuickFfsyncApp {
     preview_files: Vec<PathBuf>,
     /// The Batch Converter's files and window; its conversions run as `task`.
     batch: batch::Batch,
+    /// VMAF analysis (right click on Play Output File); runs alongside `task`.
+    vmaf: Option<vmaf::Vmaf>,
+    thumbnail: thumbnail::Thumbnail,
+    help: help::Help,
+    /// The Streams window and the selections it saved per input file.
+    streams: Option<streams::StreamsWindow>,
+    map_selections: streams::Selections,
 
     dialog: Option<(ViewportId, Dialog<Action>)>,
     icon: Arc<egui::IconData>,
@@ -293,6 +297,11 @@ impl Default for QuickFfsyncApp {
             recording: None,
             preview_files: Vec::new(),
             batch: batch::Batch::default(),
+            vmaf: None,
+            thumbnail: thumbnail::Thumbnail::default(),
+            help: help::Help::default(),
+            streams: None,
+            map_selections: streams::Selections::default(),
 
             dialog: None,
             icon: Arc::new(egui::IconData::default()),
@@ -1362,6 +1371,9 @@ impl QuickFfsyncApp {
         if let Some(task) = self.task.take() {
             task.runner.stop(STOP_TIMEOUT);
         }
+        if let Some(vmaf::Vmaf::Running { runner, .. }) = self.vmaf.take() {
+            runner.stop(STOP_TIMEOUT);
+        }
         #[cfg(windows)]
         {
             let ffmpeg =
@@ -1371,32 +1383,6 @@ impl QuickFfsyncApp {
             crate::win32::process_tree::kill_children(&names);
         }
         self.cleanup_preview_files();
-    }
-
-    // -- Hooks for Phase 8 ---------------------------------------------------
-
-    fn toggle_vmaf(&mut self, _ctx: &egui::Context) {
-        self.status_message = "VMAF analysis will be wired in Phase 8.".to_owned();
-    }
-
-    fn open_streams(&mut self, _ctx: &egui::Context) {
-        self.status_message = "Streams window will be wired in Phase 8.".to_owned();
-    }
-
-    fn open_main_help(&mut self, _ctx: &egui::Context) {
-        self.status_message = "Help window will be wired in Phase 8.".to_owned();
-    }
-
-    fn open_help(&mut self, topic: HelpTopic, _ctx: &egui::Context) {
-        let name = match topic {
-            HelpTopic::Encoder => "Quick Sync Encoder Options",
-            HelpTopic::Filters => "FFmpeg Video Filters",
-        };
-        self.status_message = format!("{name} help will be wired in Phase 8.");
-    }
-
-    fn track_thumbnail_hover(&mut self, _rect: Rect, _held: bool, _seconds: f64) {
-        // Frame preview overlay over the trim slider will be wired in Phase 8.
     }
 
     // -- Top rows ------------------------------------------------------------
@@ -1857,7 +1843,8 @@ impl QuickFfsyncApp {
             let secs = ((x - track.min.x) / track.width().max(1.0)) as f64 * d;
             if secs >= d { (d - 0.1).max(0.0) } else { secs }
         });
-        self.track_thumbnail_hover(slider.rect, held, seconds);
+        let moved = slider.dragged() && duration.is_some() && ui.input(|i| i.pointer.delta().x != 0.0);
+        self.thumbnail.track(slider.rect, held, moved, x, seconds);
         if place(ui, sub_rect(f, 692.0, 10.0, 30.0, 30.0), |ui| reset_button(ui, vec2(30.0, 30.0)))
             .clicked()
         {
@@ -1904,20 +1891,20 @@ impl QuickFfsyncApp {
 
         // Option / filter entries
         let entry_w = 537.0;
-        let fields: [(&str, &str, &mut String, &str, Option<HelpTopic>); 3] = [
+        let fields: [(&str, &str, &mut String, &str, Option<help::Topic>); 3] = [
             (
                 "Add FF Options:",
                 "ff_options",
                 &mut s.additional_options,
                 FF_OPTIONS_PLACEHOLDER,
-                Some(HelpTopic::Encoder),
+                Some(help::Topic::Encoder),
             ),
             (
                 "Add Video Filters (-vf):",
                 "vf",
                 &mut s.additional_filter_options,
                 VF_PLACEHOLDER,
-                Some(HelpTopic::Filters),
+                Some(help::Topic::Filters),
             ),
             (
                 "Add Audio Filters (-af):",
@@ -2201,6 +2188,8 @@ impl QuickFfsyncApp {
     /// other settings.
     fn update_state(&mut self, ctx: &egui::Context) {
         self.poll_task(ctx);
+        self.poll_vmaf(ctx);
+        self.thumbnail.poll(ctx, &self.s.ffmpeg_path, &self.input_file);
         self.poll_recording(ctx);
         self.minimize_when_due(ctx);
         self.poll_tray(ctx);
@@ -2354,6 +2343,7 @@ impl eframe::App for QuickFfsyncApp {
                 });
         });
 
+        self.thumbnail.show(&ctx);
         file_drag_drop_overlay(&ctx, "Drop video file to load into QuickFFSync");
         self.dialog_ui(ui, ViewportId::ROOT);
 
@@ -2369,6 +2359,8 @@ impl eframe::App for QuickFfsyncApp {
             });
         }
         self.show_batch_window(&ctx);
+        self.show_streams_window(&ctx);
+        self.show_help_windows(&ctx);
     }
 }
 

@@ -2,7 +2,6 @@
 
 mod app;
 pub mod config;
-#[allow(dead_code)] // Remaining modules/items (streams, preview_clip) wired in Phase 8
 pub mod core;
 mod recording;
 pub mod ui;
