@@ -1,17 +1,20 @@
 //! Thin Win32 helpers.
 
+pub mod process_tree;
+
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::HWND,
+    System::Diagnostics::Debug::MessageBeep,
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            GetClientRect, GetForegroundWindow, GetSystemMetrics, SM_CXSCREEN, SW_SHOWNORMAL,
-            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            GetClientRect, GetForegroundWindow, GetSystemMetrics, MB_ICONASTERISK, SM_CXSCREEN,
+            SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
         },
     },
 };
@@ -135,4 +138,9 @@ pub fn explore(path: &str) {
         cmd.arg(target);
     }
     let _ = cmd.spawn();
+}
+
+/// The "conversion complete" sound (`MessageBeep(MB_ICONASTERISK)`).
+pub fn beep() {
+    unsafe { MessageBeep(MB_ICONASTERISK) };
 }

@@ -12,7 +12,9 @@ use crate::config::{
 use crate::core::{
     command, estimate,
     filters::{self, QUICK_BUTTONS, Quick},
-    timecode,
+    probe::{self, Duration, DurationCache, InfoCache, StreamCache},
+    process::{self, Event, Exit, Runner},
+    progress, timecode,
 };
 use crate::ui::{
     dialogs::{self, Dialog, Kind, Outcome},
@@ -131,6 +133,19 @@ struct CommandWindow {
     text: String,
 }
 
+/// What the running ffmpeg is doing.
+enum TaskKind {
+    /// Convert; the command and its input give the length `time=` counts towards.
+    Convert { input: String, args: Vec<String> },
+    /// Play 10s Preview: stream copy (step 0), then encoding to `encoded`.
+    Preview { encoded: PathBuf },
+}
+
+struct Task {
+    kind: TaskKind,
+    runner: Runner,
+}
+
 /// The window height with every section closed.
 const BASE_HEIGHT: f32 = 700.0;
 /// Room left on the monitor for the title bar and the taskbar.
@@ -156,15 +171,8 @@ fn fitted_height(sections: f32, scaling: f32, monitor_height: Option<f32>) -> f3
     (BASE_HEIGHT + sections).min(max).round()
 }
 
-/// Next to our executable first, then on `PATH` (moved to `core::probe` in Phase 4).
-fn find_executable(name: &str) -> Option<PathBuf> {
-    let beside_exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name)));
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|d| d.join(name));
-    beside_exe.into_iter().chain(on_path).find(|p| p.is_file())
-}
+/// How long closing the app waits for a cancelled ffmpeg to exit.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct QuickFfsyncApp {
     /// Everything a preset / `qff_settings.json` holds.
@@ -192,12 +200,24 @@ pub struct QuickFfsyncApp {
     preset_indicator: String,
     preset_indicator_active: bool,
 
-    // Probed duration hook (populated by core::probe in Phase 4)
-    pub known_duration: Option<f64>,
+    // ffprobe
+    ffprobe: Option<PathBuf>,
+    durations: DurationCache,
+    /// Input streams, for the stream mapping of the command.
+    input_streams: StreamCache,
+    /// Input tooltip texts.
+    media_info: InfoCache,
+    /// Input whose `trim_end` should be set to its duration once probed.
+    trim_end_follows: Option<String>,
 
     // Custom command mode
     custom_command: Option<Vec<String>>,
     command_window: Option<CommandWindow>,
+
+    /// The running conversion or preview.
+    task: Option<Task>,
+    /// Temp clips of the last 10 s preview, deleted before the next one and on exit.
+    preview_files: Vec<PathBuf>,
 
     dialog: Option<(ViewportId, Dialog<Action>)>,
     icon: Arc<egui::IconData>,
@@ -232,10 +252,17 @@ impl Default for QuickFfsyncApp {
             preset_indicator: "No preset selected".to_owned(),
             preset_indicator_active: false,
 
-            known_duration: None,
+            ffprobe: None,
+            durations: DurationCache::default(),
+            input_streams: StreamCache::default(),
+            media_info: InfoCache::default(),
+            trim_end_follows: None,
 
             custom_command: None,
             command_window: None,
+
+            task: None,
+            preview_files: Vec::new(),
 
             dialog: None,
             icon: Arc::new(egui::IconData::default()),
@@ -317,6 +344,13 @@ fn renamed_output(output: &str, input: &str, codec: VideoCodec) -> Option<String
     Some(dir.join(name).to_string_lossy().into_owned())
 }
 
+/// "FFmpeg exited with error code N" with the last output line; Windows codes are
+/// shown unsigned.
+fn exit_message(code: Option<i32>, last_line: &str) -> String {
+    let code = code.map_or_else(|| "unknown".to_owned(), |c| (c as u32).to_string());
+    format!("FFmpeg exited with error code {code}.\nLast output: {last_line}")
+}
+
 fn explore(path: &str) {
     #[cfg(windows)]
     crate::win32::explore(path);
@@ -342,7 +376,7 @@ impl QuickFfsyncApp {
             icon: Arc::new(crate::window_icon()),
             ..Self::default()
         };
-        if let Some(ffmpeg) = find_executable("ffmpeg.exe") {
+        if let Some(ffmpeg) = probe::find_executable("ffmpeg.exe") {
             app.s.ffmpeg_path = ffmpeg.to_string_lossy().into_owned();
         }
         // A saved FFmpeg path wins over the detected one if it still exists
@@ -351,6 +385,7 @@ impl QuickFfsyncApp {
             eprintln!("Error loading settings: {e}");
         }
         app.settings_file = Some(file);
+        app.ffprobe = probe::ffprobe_for(&app.s.ffmpeg_path);
         app.fix_codec_dependent();
         app.restore_preset_selection();
         app.observed_settings = app.s.clone();
@@ -449,7 +484,7 @@ impl QuickFfsyncApp {
             .to_string_lossy()
             .into_owned();
         self.s.trim_start = "00:00:00".to_owned();
-        self.known_duration = None;
+        self.trim_end_follows = Some(self.input_file.clone());
         self.status_message = "File selected. Ready for conversion.".to_owned();
         self.custom_command = None;
     }
@@ -546,6 +581,7 @@ impl QuickFfsyncApp {
             "FFmpeg found but FFprobe not found in the same directory"
         }
         .to_owned();
+        self.ffprobe = probe::ffprobe_for(&self.s.ffmpeg_path);
     }
 
     // -- Settings logic ------------------------------------------------------
@@ -641,6 +677,7 @@ impl QuickFfsyncApp {
     fn load_custom_preset(&mut self, name: &str) {
         match presets::load(&self.presets_dir, name) {
             Ok(map) => {
+                let ffmpeg = self.s.ffmpeg_path.clone();
                 let batch_output_folder = self.s.batch_output_folder.clone();
                 let batch_same_folder = self.s.batch_same_folder;
                 let batch_change_container = self.s.batch_change_container;
@@ -650,6 +687,9 @@ impl QuickFfsyncApp {
                 self.s.batch_same_folder = batch_same_folder;
                 self.s.batch_change_container = batch_change_container;
                 self.s.batch_output_container = batch_output_container;
+                if self.s.ffmpeg_path != ffmpeg {
+                    self.ffprobe = probe::ffprobe_for(&self.s.ffmpeg_path);
+                }
                 self.fix_codec_dependent();
                 self.s.custom_preset_selected = name.to_owned();
                 self.s.selected_preset = "custom".to_owned();
@@ -745,16 +785,21 @@ impl QuickFfsyncApp {
     // -- Trimming ------------------------------------------------------------
 
     fn duration(&self) -> Option<f64> {
-        self.known_duration
+        self.durations.known(&self.input_file)
     }
 
     /// The slider's reset button: full range of the current input.
     fn reset_trim(&mut self) {
         self.s.trim_start = "00:00:00".to_owned();
-        self.s.trim_end = match self.known_duration.filter(|d| *d > 0.0) {
-            Some(d) => timecode::format(d),
-            None => "00:00:00".to_owned(),
-        };
+        if self.input_file.is_empty() {
+            self.s.trim_end = "00:00:00".to_owned();
+            self.trim_end_follows = None;
+        } else if let Some(d) = self.durations.known(&self.input_file) {
+            self.s.trim_end = timecode::format(d);
+            self.trim_end_follows = None;
+        } else {
+            self.trim_end_follows = Some(self.input_file.clone());
+        }
     }
 
     fn validate_trim(&mut self, is_start: bool) -> bool {
@@ -806,8 +851,14 @@ impl QuickFfsyncApp {
             input: &self.input_file,
             output: &self.output_file,
             additional_enabled: self.expand_additional_options,
-            streams: None,
+            streams: self.input_streams.value(&self.input_file).map(|s| &**s),
         }
+    }
+
+    /// Probes the input's streams now if the background probe has not finished, so
+    /// the command is built for them.
+    fn resolve_input_streams(&mut self) {
+        self.input_streams.resolve(self.ffprobe.as_deref(), &self.input_file);
     }
 
     fn preview_command(&self) -> Result<Vec<String>, String> {
@@ -823,6 +874,7 @@ impl QuickFfsyncApp {
             self.message(Kind::Error, "Error", "Please select an input file first.");
             return;
         }
+        self.resolve_input_streams();
         match self.preview_command() {
             Ok(cmd) => self.command_window = Some(CommandWindow { text: command::join(&cmd) }),
             Err(e) => self.message(Kind::Error, "Error", format!("Could not generate command: {e}")),
@@ -834,10 +886,13 @@ impl QuickFfsyncApp {
     fn copy_command(&mut self, ctx: &egui::Context) {
         let args = match &self.command_window {
             Some(w) => command::split(w.text.trim()),
-            None => match self.preview_command() {
-                Ok(cmd) => cmd,
-                Err(_) => return,
-            },
+            None => {
+                self.resolve_input_streams();
+                match self.preview_command() {
+                    Ok(cmd) => cmd,
+                    Err(_) => return,
+                }
+            }
         };
         ctx.copy_text(command::join(&args));
         self.ffmpeg_output = "Command copied to clipboard!".to_owned();
@@ -962,7 +1017,189 @@ impl QuickFfsyncApp {
         }
     }
 
-    // -- Hooks for Phases 4–8 ------------------------------------------------
+    // -- Running ffmpeg ------------------------------------------------------
+
+    /// Convert / Cancel.
+    fn toggle_conversion(&mut self, ctx: &egui::Context) {
+        match &self.task {
+            Some(Task { kind: TaskKind::Convert { .. }, runner }) => runner.cancel(),
+            Some(_) => self.message(Kind::Error, "Error", "Please wait until preview creation completes"),
+            None => self.start_conversion(ctx),
+        }
+    }
+
+    /// An applied custom command runs as it is.
+    fn start_conversion(&mut self, ctx: &egui::Context) {
+        let args = match &self.custom_command {
+            Some(custom) => custom.clone(),
+            None => {
+                self.resolve_input_streams();
+                match command::build(&self.s, &self.job()) {
+                    Ok(args) => args,
+                    Err(e) => return self.message(Kind::Error, "Error", e),
+                }
+            }
+        };
+        let input = args
+            .iter()
+            .position(|a| a == "-i")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        self.progress = Some(0.0);
+        self.status_message = "Conversion in progress...".to_owned();
+        self.ffmpeg_output = "Starting conversion...".to_owned();
+        let runner = Runner::start(vec![args.clone()], ctx);
+        self.task = Some(Task { kind: TaskKind::Convert { input, args }, runner });
+    }
+
+    fn toggle_pause(&mut self) {}
+
+    /// Play 10s Preview / Cancel Preview.
+    fn toggle_preview(&mut self, ctx: &egui::Context) {
+        match &self.task {
+            Some(Task { kind: TaskKind::Preview { .. }, runner }) => return runner.cancel(),
+            Some(_) => return self.message(Kind::Error, "Error", "Please wait until current process completes"),
+            None => {}
+        }
+        if self.s.trim_streamcopy {
+            return self.message(Kind::Error, "Error", "Preview is not available in Streamcopy mode");
+        }
+        if self.input_file.is_empty() {
+            return self.message(Kind::Error, "Error", "Please select input file first");
+        }
+        let duration = match self.durations.state(&self.input_file) {
+            Some(Duration::Known(d)) => Some(d),
+            Some(Duration::Failed) => None,
+            // Still probing: ask directly
+            _ => self.ffprobe.as_deref().and_then(|p| probe::duration(p, &self.input_file)),
+        };
+        let Some(duration) = duration.filter(|d| *d > 0.0) else {
+            return self.message(Kind::Error, "Error", "Could not get video duration");
+        };
+        self.cleanup_preview_files();
+        self.resolve_input_streams();
+        let temp = std::env::temp_dir();
+        let clip = match command::preview_clip(
+            self.custom_command.as_deref(),
+            &self.s,
+            &self.job(),
+            duration,
+            &temp,
+        ) {
+            Ok(clip) => clip,
+            Err(e) => return self.message(Kind::Error, "Error", format!("Preview encoding failed: {e}")),
+        };
+        self.preview_files = vec![clip.clip, clip.encoded.clone()];
+        self.status_message = "Creating 10-second preview...".to_owned();
+        self.ffmpeg_output = "Starting preview encoding...".to_owned();
+        self.progress = Some(0.0);
+        let runner = Runner::start(vec![clip.copy, clip.encode], ctx);
+        self.task = Some(Task { kind: TaskKind::Preview { encoded: clip.encoded }, runner });
+    }
+
+    fn poll_task(&mut self, ctx: &egui::Context) {
+        let Some(task) = &self.task else { return };
+        for event in task.runner.poll() {
+            match event {
+                Event::Line { step, text } => self.task_line(step, text, ctx),
+                Event::Finished(outcome) => {
+                    if let Some(task) = self.task.take() {
+                        self.task_finished(task.kind, outcome);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shows an output line and the progress from its `time=`.
+    fn task_line(&mut self, step: usize, text: String, ctx: &egui::Context) {
+        let Some(task) = &self.task else { return };
+        let total = match &task.kind {
+            TaskKind::Convert { input, args } => {
+                let duration = match self.durations.get(self.ffprobe.as_deref(), input, ctx) {
+                    Some(Duration::Known(d)) => Some(d),
+                    _ => None,
+                };
+                progress::expected_duration(args, duration)
+            }
+            // The preview's stream copy is not part of its progress
+            TaskKind::Preview { .. } if step == 0 => return,
+            TaskKind::Preview { .. } => Some(command::PREVIEW_SECONDS),
+        };
+        if let (Some(time), Some(total)) = (progress::time(&text), total) {
+            let fraction = progress::fraction(time, total);
+            self.progress = Some(fraction);
+        }
+        self.ffmpeg_output = text;
+    }
+
+    fn task_finished(&mut self, kind: TaskKind, outcome: process::Outcome) {
+        self.progress = None;
+        self.ffmpeg_output.clear();
+        match kind {
+            TaskKind::Convert { .. } => self.conversion_finished(outcome),
+            TaskKind::Preview { encoded } => self.preview_finished(outcome, &encoded),
+        }
+    }
+
+    fn conversion_finished(&mut self, outcome: process::Outcome) {
+        match outcome.exit {
+            Exit::Success => {
+                self.status_message = "Conversion complete!".to_owned();
+                #[cfg(windows)]
+                crate::win32::beep();
+            }
+            Exit::Cancelled => {
+                self.status_message = "Conversion cancelled by user".to_owned();
+                self.message(Kind::Info, "Cancelled", "Conversion was cancelled");
+            }
+            Exit::Failed(code) => {
+                self.status_message = "Conversion error!".to_owned();
+                self.message(Kind::Error, "Error", exit_message(code, &outcome.last_line));
+            }
+            Exit::SpawnFailed(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.status_message = "Error: ffmpeg.exe not found.".to_owned();
+                self.message(
+                    Kind::Error,
+                    "Error",
+                    "ffmpeg.exe not found. Ensure it's in the program folder or system PATH.",
+                );
+            }
+            Exit::SpawnFailed(_) => {
+                self.status_message = "An unexpected error occurred during conversion".to_owned();
+                self.message(
+                    Kind::Error,
+                    "Unexpected Error",
+                    "An unexpected error occurred during conversion",
+                );
+            }
+        }
+    }
+
+    fn preview_finished(&mut self, outcome: process::Outcome, encoded: &Path) {
+        self.status_message = match (outcome.step, outcome.exit) {
+            (_, Exit::Cancelled) => "Preview creation cancelled".to_owned(),
+            (_, Exit::Success) => {
+                if encoded.exists() {
+                    self.open_file(encoded);
+                }
+                "Preview created successfully!".to_owned()
+            }
+            // The stream copy: show the error and leave the status alone
+            (0, failure) => {
+                let reason = match failure {
+                    Exit::Failed(code) => exit_message(code, &outcome.last_line),
+                    Exit::SpawnFailed(e) => e.to_string(),
+                    _ => unreachable!(),
+                };
+                self.message(Kind::Error, "Error", format!("Streamcopy failed: {reason}"));
+                "Preview creation failed!".to_owned()
+            }
+            (_, Exit::SpawnFailed(e)) => format!("Preview error: {e}"),
+            (_, Exit::Failed(_)) => "Preview creation failed!".to_owned(),
+        };
+    }
 
     /// Play Input File / Play Output File.
     fn play(&mut self, output: bool) {
@@ -981,22 +1218,47 @@ impl QuickFfsyncApp {
         } else if !path.exists() {
             self.message(Kind::Error, "Error", missing);
         } else {
-            #[cfg(windows)]
-            if let Err(e) = crate::win32::open_file(&path) {
-                self.message(Kind::Error, "Error", format!("Could not play file: {e}"));
+            self.open_file(&path);
+        }
+    }
+
+    /// Opens `path` in its default application (`os.startfile`).
+    fn open_file(&mut self, path: &Path) {
+        #[cfg(windows)]
+        if let Err(e) = crate::win32::open_file(path) {
+            self.message(Kind::Error, "Error", format!("Could not play file: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    fn cleanup_preview_files(&mut self) {
+        for file in self.preview_files.drain(..) {
+            if file.exists()
+                && let Err(e) = std::fs::remove_file(&file)
+            {
+                eprintln!("Error deleting temp file {}: {e}", file.display());
             }
         }
     }
 
-    fn toggle_conversion(&mut self, _ctx: &egui::Context) {
-        self.status_message = "Conversion engine will be wired in Phase 4.".to_owned();
+    /// On exit: stops the running ffmpeg and any other ffmpeg / ffprobe we started.
+    fn stop_processes(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.runner.stop(STOP_TIMEOUT);
+        }
+        #[cfg(windows)]
+        {
+            let ffmpeg =
+                Path::new(&self.s.ffmpeg_path).file_name().map(|n| n.to_string_lossy().into_owned());
+            let mut names = vec!["ffmpeg.exe", "ffprobe.exe"];
+            names.extend(ffmpeg.as_deref());
+            crate::win32::process_tree::kill_children(&names);
+        }
+        self.cleanup_preview_files();
     }
 
-    fn toggle_pause(&mut self) {}
-
-    fn toggle_preview(&mut self, _ctx: &egui::Context) {
-        self.status_message = "10s Preview will be wired in Phase 4.".to_owned();
-    }
+    // -- Hooks for Phases 6–8 ------------------------------------------------
 
     fn open_batch_converter(&mut self, _ctx: &egui::Context) {
         self.status_message = "Batch Converter will be wired in Phase 6.".to_owned();
@@ -1061,7 +1323,7 @@ impl QuickFfsyncApp {
     }
 
     fn path_rows(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let (_, browse) = Self::path_row(
+        let (input, browse) = Self::path_row(
             ui,
             "Input File:",
             &mut self.input_file,
@@ -1070,6 +1332,13 @@ impl QuickFfsyncApp {
             "Browse",
             ButtonKind::Accent,
         );
+        if !self.input_file.is_empty() && self.task.is_none() {
+            input.on_hover_ui(|ui| {
+                let info = self.media_info.get(self.ffprobe.as_deref(), &self.input_file, ui.ctx());
+                ui.set_max_width(600.0);
+                ui.label(egui::RichText::new(info).font(FontId::monospace(14.0)));
+            });
+        }
         if browse.clicked() {
             self.browse_input(frame);
         } else if browse.secondary_clicked() {
@@ -1679,9 +1948,12 @@ impl QuickFfsyncApp {
         }
         let Ok(video) = self.s.bitrate.trim().parse::<i64>() else { return String::new() };
         let audio = estimate::audio_kbps(&self.s.audio_option, &self.s.custom_abitrate);
-        match self.duration() {
-            Some(d) => format!("Estimated size: {:.2} MB", estimate::size_mb(video as f64, audio, d)),
-            None => String::new(),
+        match self.durations.state(&self.input_file) {
+            Some(Duration::Known(d)) if d > 0.0 => {
+                format!("Estimated size: {:.2} MB", estimate::size_mb(video as f64, audio, d))
+            }
+            Some(Duration::Failed) => "Estimated size: Could not get duration".to_owned(),
+            _ => String::new(),
         }
     }
 
@@ -1740,10 +2012,11 @@ impl QuickFfsyncApp {
         let gap = 4.0;
         let r = row(ui, h);
         let w = (r.width() - gap * 4.0) / 5.0;
-        let preview = if self.s.trim_streamcopy {
-            ("Play 10s Preview", ButtonKind::Disabled)
-        } else {
-            ("Play 10s Preview", ButtonKind::Secondary)
+        // The preview stays cancellable even if Copy mode is switched on meanwhile
+        let preview = match &self.task {
+            Some(Task { kind: TaskKind::Preview { .. }, .. }) => ("Cancel Preview", ButtonKind::Red),
+            _ if self.s.trim_streamcopy => ("Play 10s Preview", ButtonKind::Disabled),
+            _ => ("Play 10s Preview", ButtonKind::Secondary),
         };
         let buttons = [
             ("Play Input File", ButtonKind::Secondary),
@@ -1780,7 +2053,11 @@ impl QuickFfsyncApp {
 
         ui.add_space(10.0);
         let r = row(ui, h);
-        let convert = place(ui, r, |ui| bold_button(ui, r.size(), "Convert", ButtonKind::Accent));
+        let (text, kind) = match &self.task {
+            Some(Task { kind: TaskKind::Convert { .. }, .. }) => ("Cancel", ButtonKind::Red),
+            _ => ("Convert", ButtonKind::Accent),
+        };
+        let convert = place(ui, r, |ui| bold_button(ui, r.size(), text, kind));
         if convert.clicked() {
             self.toggle_conversion(&ctx);
         } else if convert.secondary_clicked() {
@@ -1809,6 +2086,30 @@ impl QuickFfsyncApp {
         });
         let height = fitted_height(opened, scaling.round(), monitor);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(820.0, height)));
+    }
+
+    /// Per-frame bookkeeping: ffmpeg output, finished probes and state that follows
+    /// other settings.
+    fn update_state(&mut self, ctx: &egui::Context) {
+        self.poll_task(ctx);
+        self.durations.poll();
+        self.input_streams.poll();
+        // Probe the current input (size estimate, trim slider, stream mapping)
+        if self.task.is_none() {
+            self.durations.get(self.ffprobe.as_deref(), &self.input_file, ctx);
+            self.input_streams.get(self.ffprobe.as_deref(), &self.input_file, ctx);
+        }
+        if let Some(file) = &self.trim_end_follows {
+            match self.durations.get(self.ffprobe.as_deref(), file, ctx) {
+                Some(Duration::Pending) => {}
+                Some(Duration::Known(d)) if *file == self.input_file && d > 0.0 => {
+                    self.s.trim_end = timecode::format(d);
+                    self.trim_end_follows = None;
+                }
+                _ => self.trim_end_follows = None,
+            }
+        }
+        self.autosave(ctx);
     }
 
     /// Restarts the save delay on every settings change and saves once it runs out.
@@ -1840,12 +2141,13 @@ impl QuickFfsyncApp {
 
 impl eframe::App for QuickFfsyncApp {
     fn on_exit(&mut self) {
+        self.stop_processes();
         self.save_settings();
     }
 
     /// Runs before every frame and also while the window is minimized.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.autosave(ctx);
+        self.update_state(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -2218,7 +2520,8 @@ mod tests {
 
     #[test]
     fn estimated_size_handles_icq_and_bitrate() {
-        let mut app = QuickFfsyncApp { known_duration: Some(60.0), ..Default::default() };
+        let mut app = QuickFfsyncApp { input_file: "a.mp4".into(), ..Default::default() };
+        app.durations.set("a.mp4", Duration::Known(60.0));
         assert_eq!(app.estimated_size(), "Estimated size: Not available for ICQ");
 
         app.s.icq_mode = false;
@@ -2230,6 +2533,9 @@ mod tests {
         app.s.codec = VideoCodec::Vp9;
         app.s.icq_mode = true;
         assert_eq!(app.estimated_size(), "Estimated size: 45.12 MB");
+
+        app.durations.set("a.mp4", Duration::Failed);
+        assert_eq!(app.estimated_size(), "Estimated size: Could not get duration");
     }
 
     #[test]
@@ -2316,5 +2622,131 @@ mod tests {
         assert!(!app.s.icq_mode);
         assert_eq!(app.s.encoder_preset, "medium");
         assert_eq!(app.s.encoder_look_ahead_depth, "40");
+    }
+
+    /// Polls until the running task is done.
+    fn finish_task(app: &mut QuickFfsyncApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while app.task.is_some() && Instant::now() < deadline {
+            app.poll_task(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.task.is_none(), "task finished");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_reports_progress_and_errors() {
+        let ctx = egui::Context::default();
+        let mut app = QuickFfsyncApp::default();
+        // A stand-in for ffmpeg: prints a status line, then fails
+        let fake = "cmd /c echo frame=1 time=00:00:05.00 -t 10 & exit 2";
+        app.custom_command = Some(fake.split(' ').map(str::to_owned).collect());
+        app.toggle_conversion(&ctx);
+        assert_eq!(app.status_message, "Conversion in progress...");
+        app.task_line(0, "frame=1 time=00:00:05.00".into(), &ctx);
+        assert_eq!(app.progress, Some(0.5), "-t 10 is the expected length");
+
+        finish_task(&mut app, &ctx);
+        assert_eq!(app.status_message, "Conversion error!");
+        assert_eq!(app.progress, None);
+        let (_, dialog) = app.dialog.as_ref().expect("error dialog");
+        assert_eq!(
+            dialog.message,
+            "FFmpeg exited with error code 2.\nLast output: frame=1 time=00:00:05.00 -t 10"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_and_missing_ffmpeg() {
+        let ctx = egui::Context::default();
+        let ping = "ping -n 30 127.0.0.1".split(' ').map(str::to_owned).collect();
+        let mut app = QuickFfsyncApp { custom_command: Some(ping), ..Default::default() };
+        app.toggle_conversion(&ctx);
+        app.toggle_conversion(&ctx);
+        finish_task(&mut app, &ctx);
+        assert_eq!(app.status_message, "Conversion cancelled by user");
+
+        app.custom_command = Some(vec![r"Z:\missing\ffmpeg.exe".into(), "-i".into(), "a".into(), "b".into()]);
+        app.toggle_conversion(&ctx);
+        finish_task(&mut app, &ctx);
+        assert_eq!(app.status_message, "Error: ffmpeg.exe not found.");
+    }
+
+    #[test]
+    fn preview_and_play_check_their_inputs() {
+        let ctx = egui::Context::default();
+        let mut app = QuickFfsyncApp {
+            s: Settings { trim_streamcopy: true, ..Default::default() },
+            ..Default::default()
+        };
+        app.toggle_preview(&ctx);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Preview is not available in Streamcopy mode");
+        app.s.trim_streamcopy = false;
+        app.toggle_preview(&ctx);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Please select input file first");
+        app.input_file = r"Z:\missing.mp4".into();
+        app.toggle_preview(&ctx);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Could not get video duration");
+        assert!(app.task.is_none());
+
+        app.play(false);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Input file does not exist");
+        app.play(true);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Output file is not specified");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_progress_ignores_copy_step_and_cancels_cleanly() {
+        let ctx = egui::Context::default();
+        let temp = std::env::temp_dir();
+        let dummy_clip = temp.join(format!("quickffsync-preview-copy-{}.mp4", std::process::id()));
+        let dummy_enc = temp.join(format!("quickffsync-preview-enc-{}.mp4", std::process::id()));
+        std::fs::write(&dummy_clip, b"clip").unwrap();
+        std::fs::write(&dummy_enc, b"enc").unwrap();
+
+        let ping = "ping -n 30 127.0.0.1".split(' ').map(str::to_owned).collect();
+        let runner = Runner::start(vec![ping], &ctx);
+        let mut app = QuickFfsyncApp {
+            progress: Some(0.0),
+            preview_files: vec![dummy_clip.clone(), dummy_enc.clone()],
+            task: Some(Task { kind: TaskKind::Preview { encoded: dummy_enc.clone() }, runner }),
+            ..Default::default()
+        };
+
+        // Step 0 (streamcopy) does not update preview progress
+        app.task_line(0, "frame=1 time=00:00:05.00".into(), &ctx);
+        assert_eq!(app.progress, Some(0.0));
+        // Step 1 (encode) counts towards 10s preview duration
+        app.task_line(1, "frame=1 time=00:00:05.00".into(), &ctx);
+        assert_eq!(app.progress, Some(0.5));
+
+        app.toggle_preview(&ctx);
+        finish_task(&mut app, &ctx);
+        assert_eq!(app.status_message, "Preview creation cancelled");
+        assert_eq!(app.progress, None);
+
+        app.cleanup_preview_files();
+        assert!(!dummy_clip.exists());
+        assert!(!dummy_enc.exists());
+    }
+
+    #[test]
+    fn command_build_uses_cached_streams() {
+        let streams = crate::core::streams::parse(
+            "Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 25 fps\n\
+             Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp",
+        );
+        let mut app = QuickFfsyncApp {
+            input_file: "clip.mp4".into(),
+            output_file: "out.mp4".into(),
+            ..Default::default()
+        };
+        app.s.ffmpeg_path = "ffmpeg.exe".into();
+        app.input_streams.set("clip.mp4", probe::Probed::Known(Arc::new(streams)));
+        let cmd = app.preview_command().unwrap().join(" ");
+        assert!(!cmd.contains("-map"), "simple 1V+1A input omits -map: {cmd}");
     }
 }
