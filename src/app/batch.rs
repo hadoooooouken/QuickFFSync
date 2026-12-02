@@ -613,6 +613,7 @@ impl QuickFfsyncApp {
     fn batch_window_ui(&mut self, ui: &mut Ui) {
         enum Clicked {
             OutputFolder,
+            OpenOutputFolder,
             AddFiles,
             Close,
             RemoveAll,
@@ -675,11 +676,18 @@ impl QuickFfsyncApp {
             } else {
                 ButtonKind::Accent
             };
-            let folder_clicked =
-                place(ui, folder_button, |ui| button(ui, folder_button.size(), "Output Folder", folder_kind))
-                    .clicked();
-            if folder_clicked && folder_kind != ButtonKind::Disabled {
+            let folder_resp = place(ui, folder_button, |ui| {
+                let btn = button(ui, folder_button.size(), "Output Folder", folder_kind);
+                if self.s.batch_same_folder {
+                    btn
+                } else {
+                    btn.on_hover_text("Right-click to open folder in Explorer")
+                }
+            });
+            if folder_resp.clicked() && folder_kind != ButtonKind::Disabled {
                 clicked = Some(Clicked::OutputFolder);
+            } else if folder_resp.secondary_clicked() && !self.s.batch_same_folder {
+                clicked = Some(Clicked::OpenOutputFolder);
             }
             // Kept against the container menu so the two stay together when the window widens
             place(ui, cell(r, col, col - 10.0), |ui| {
@@ -728,6 +736,16 @@ impl QuickFfsyncApp {
 
         match clicked {
             Some(Clicked::OutputFolder) => self.batch_select_output_folder(),
+            Some(Clicked::OpenOutputFolder) => {
+                let target = if !self.s.batch_output_folder.is_empty() {
+                    &self.s.batch_output_folder
+                } else {
+                    &self.s.last_output_dir
+                };
+                if !target.is_empty() {
+                    super::explore(target);
+                }
+            }
             Some(Clicked::AddFiles) => self.batch_add_files(),
             Some(Clicked::Close) => self.batch.open = false,
             Some(Clicked::RemoveAll) => self.batch.clear(),

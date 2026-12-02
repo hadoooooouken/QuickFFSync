@@ -1,0 +1,10 @@
+{
+    "encoder_hwaccel": "qsv",
+    "fps_option": "source",
+    "fps_mode": "auto",
+    "video_format_option": "source",
+    "additional_filter_options": "vpp_qsv=w=1920:h=-1,hwdownload,format=nv12,eq=saturation=2",
+    "selected_preset": "custom",
+    "custom_preset_selected": "video/gpu_to_cpu_hwdownload",
+    "version": "2.0.0"
+}

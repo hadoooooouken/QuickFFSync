@@ -1015,6 +1015,14 @@ pub fn text_checkbox(ui: &mut Ui, is_expanded: &mut bool, title: &str) -> Respon
 // Trim slider & progress bar
 // ---------------------------------------------------------------------------
 
+fn move_trim_handle(handle: u8, frac: f32, start: &mut f32, end: &mut f32) {
+    if handle == 0 {
+        *start = frac.min(*end);
+    } else {
+        *end = frac.max(*start);
+    }
+}
+
 /// Two-handle range slider for trimming: grey 3px track,
 /// blue selection bar and 16px blue handles. `start`/`end` are fractions 0..=1.
 pub fn trim_slider(ui: &mut Ui, size: Vec2, start: &mut f32, end: &mut f32) -> Response {
@@ -1025,25 +1033,26 @@ pub fn trim_slider(ui: &mut Ui, size: Vec2, start: &mut f32, end: &mut f32) -> R
     let y = rect.center().y;
     let to_x = |f: f32| x0 + f.clamp(0.0, 1.0) * span;
     let to_frac = |x: f32| ((x - x0) / span).clamp(0.0, 1.0);
+    let nearer = |x: f32, s: f32, e: f32| if (x - to_x(s)).abs() <= (x - to_x(e)).abs() { 0u8 } else { 1u8 };
 
     // Which handle is being dragged: 0 = start, 1 = end
     let drag_id = response.id.with("handle");
     if response.drag_started()
         && let Some(p) = response.interact_pointer_pos()
     {
-        let handle = if (p.x - to_x(*start)).abs() <= (p.x - to_x(*end)).abs() { 0u8 } else { 1u8 };
-        ui.data_mut(|d| d.insert_temp(drag_id, handle));
+        ui.data_mut(|d| d.insert_temp(drag_id, nearer(p.x, *start, *end)));
     }
     if response.dragged()
         && let (Some(p), Some(handle)) =
             (response.interact_pointer_pos(), ui.data(|d| d.get_temp::<u8>(drag_id)))
     {
-        let f = to_frac(p.x);
-        if handle == 0 {
-            *start = f.min(*end);
-        } else {
-            *end = f.max(*start);
-        }
+        move_trim_handle(handle, to_frac(p.x), start, end);
+        response.mark_changed();
+    } else if response.clicked()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        let handle = nearer(p.x, *start, *end);
+        move_trim_handle(handle, to_frac(p.x), start, end);
         response.mark_changed();
     }
 
@@ -1359,6 +1368,63 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!((start - end).abs() < f32::EPSILON, "start={start} must clamp to end={end}");
+    }
+
+    #[test]
+    fn trim_slider_click_moves_nearer_handle() {
+        let ctx = Context::default();
+        let mut start = 0.0_f32;
+        let mut end = 1.0_f32;
+        let size = vec2(220.0, 30.0);
+
+        let mut slider_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            slider_rect = trim_slider(ui, size, &mut start, &mut end).rect;
+        });
+        out.textures_delta.clear();
+
+        let x0 = slider_rect.min.x + 10.0;
+        let y = slider_rect.center().y;
+        let click_at = |x: f32, start: &mut f32, end: &mut f32| {
+            let mut down = egui::RawInput::default();
+            down.events.push(egui::Event::PointerMoved(pos2(x, y)));
+            down.events.push(egui::Event::PointerButton {
+                pos: pos2(x, y),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            ctx.run_ui(down, |ui| {
+                trim_slider(ui, size, start, end);
+            })
+            .textures_delta
+            .clear();
+
+            let mut up = egui::RawInput::default();
+            up.events.push(egui::Event::PointerButton {
+                pos: pos2(x, y),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            let mut changed = false;
+            ctx.run_ui(up, |ui| {
+                changed = trim_slider(ui, size, start, end).changed();
+            })
+            .textures_delta
+            .clear();
+            changed
+        };
+
+        // Click at 25% moves the nearer start handle
+        assert!(click_at(x0 + 50.0, &mut start, &mut end));
+        assert!((start - 0.25).abs() < 0.02, "start={start}");
+        assert!((end - 1.0).abs() < f32::EPSILON);
+
+        // Click at 80% moves the nearer end handle
+        assert!(click_at(x0 + 160.0, &mut start, &mut end));
+        assert!((start - 0.25).abs() < 0.02);
+        assert!((end - 0.80).abs() < 0.02, "end={end}");
     }
 
     #[test]

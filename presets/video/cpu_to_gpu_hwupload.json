@@ -1,0 +1,12 @@
+{
+    "encoder_hwaccel": "auto",
+    "fps_option": "source",
+    "fps_mode": "auto",
+    "video_format_option": "source",
+    "precise_trim": false,
+    "additional_options": "-init_hw_device qsv=hw -filter_hw_device hw",
+    "additional_filter_options": "hqdn3d=2:1.5:3:2.25,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=w=3840:h=-1",
+    "selected_preset": "custom",
+    "custom_preset_selected": "video/cpu_to_gpu_hwupload",
+    "version": "2.0.0"
+}

@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::config::settings::Settings;
 use crate::core::command;
 
-/// ddagrab frame rate: the FPS setting, 60 for "source".
+/// ddagrab frame rate: the FPS setting, 60 for "source" or an empty custom value.
 pub fn frame_rate(s: &Settings) -> &str {
     match s.fps_option.as_str() {
         "" | "source" => "60",
-        "custom" => &s.custom_fps,
+        "custom" => {
+            let fps = s.custom_fps.trim();
+            if fps.is_empty() { "60" } else { fps }
+        }
         fps => fps,
     }
 }
@@ -175,6 +178,9 @@ mod tests {
 
         let s = Settings { fps_option: "24000/1001".into(), ..Default::default() };
         assert_eq!(frame_rate(&s), "24000/1001");
+
+        let s = Settings { fps_option: "custom".into(), custom_fps: "   ".into(), ..Default::default() };
+        assert_eq!(frame_rate(&s), "60");
     }
 
     #[test]

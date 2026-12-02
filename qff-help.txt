@@ -57,11 +57,12 @@ Main Tier = Standard applications
 High Tier = Professional broadcasting (higher bitrates)
 
 #HW Accel
-auto, qsv
+auto, qsv, dxva2, d3d11va, d3d12va, opencl, vulkan
 
-Hardware acceleration method for Intel Quick Sync Video:
+Hardware decoding acceleration method:
 auto = Automatic detection
-qsv = Intel Quick Sync Video acceleration
+qsv = Intel Quick Sync Video hardware decoding
+dxva2 / d3d11va / d3d12va / opencl / vulkan = Alternative DirectX / GPU decoding APIs
 
 #Rate-Control
 vbr, cbr
@@ -193,7 +194,7 @@ atempo=0.5
 Halves audio playback speed (2x slower).
 
 #Sharpness
-unsharp=5:5:1.15:3:3:0.0
+unsharp=5:5:1.0:3:3:0.0
 
 Enhances image sharpness using unsharp mask.
 Format: luma_msize_x:luma_msize_y:luma_amount:chroma_msize_x:chroma_msize_y:chroma_amount.
@@ -305,7 +306,7 @@ Flip the input video vertically.
 
 #Trim Slider
 Visual timeline for setting trim points with thumbnail preview.
-Drag handles to set start and end times accurately.
+Drag handles or click along the slider to move the nearer handle accurately.
 
 #Copy Checkbox
 The Copy checkbox enables stream copy mode for trimming operations.
@@ -322,6 +323,15 @@ Usable for stream copy mode (eliminates freezing at the beginning of the video).
 #Custom Command Editor
 Enables direct editing of the FFmpeg command line.
 Useful for advanced users who need specific parameters.
+
+#Presets
+Built-in profiles:
+- Default (Reset), FHD Fast, FHD Quality, HD Fast, HD Quality.
+
+Custom Presets (presets\ folder):
+- Organized into expandable category subfolders (audio, scale, tools, vfx, video); presets in the root folder can use "[group] name.json" to appear under a category.
+- Use the Search box at the bottom of the Preset menu to filter presets by name or category.
+- Use Save As, Save, and Delete to manage your own presets (use "group/name" in Save As to place a preset into a category).
 
 #Playback Controls
 Play Input File = Opens original file in system default player
@@ -419,14 +429,14 @@ By default, when you convert a video, FFmpeg uses an automatic selection logic t
 
 The Streams tool allows you to bypass this limitation, enabling you to keep multiple audio languages, include specific subtitle tracks, or select exactly which video stream you want to process.
 
-**Important**: Unlike standard FFmpeg, this application is configured to include ALL streams from the source file by default. The Streams Selection tool is used when you want to EXCLUDE specific tracks or pick exactly what you need.
+**Smart Stream Selection**: For files with multiple video/audio tracks or subtitles, QuickFFSync automatically inspects streams with FFprobe and preserves valid tracks (leaving out bitmap subtitles in MP4/MOV and attached cover art in MKV). The Streams Selection window lets you override this and pick exact tracks.
 
 #Streams Button
 - Opens the Stream Selection window (uses the first file in Batch Converter if Input File is empty).
 - Displays all detected streams with detailed metadata (codec, language, channels, resolution, etc.).
 - Allows manual selection of tracks via checkboxes.
 - When you select streams manually, the application adds the necessary -map flags to ensure FFmpeg includes exactly what you chose.
-- If no streams are manually selected, the application follows default FFmpeg stream selection logic.
+- If no streams are manually selected, QuickFFSync uses smart FFprobe-based stream selection (simple 1-video + 1-audio files use default FFmpeg mapping without extra -map flags).
 
 #Stream Selection Window
 - Video Streams: Toggle individual video tracks.

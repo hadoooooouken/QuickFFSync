@@ -15,6 +15,8 @@
     - The command preview keeps arguments with spaces (e.g. `-metadata title="a b"`) when the command is edited and applied;
     - Enabling **Copy** in Trimming no longer resets the audio setting to copy;
     - Loading a preset keeps its profile (e.g. `main10`) instead of resetting it, and keeps **Intelligent Constant Quality** disabled for `VP9`;
+    - Kept `-hwaccel_output_format:v qsv` active for pure QSV filter chains (`vpp_qsv`, `scale_qsv`, `deinterlace_qsv`) when no CPU filters precede them;
+    - Expanded shipped presets with shared VFX filters + GoPro SuperView GLSL shader (`presets/shaders/superview.glsl`), `audio/normalize_loudness`, `scale/qsv-*`, `video/cpu_to_gpu_hwupload`, `video/gpu_to_cpu_hwdownload`, `video/deinterlace_qsv`, `video/netflix_dv_p5_to_sdr`, and `video/qsv_optimal`;
     - Added `MP3 320`, `FLAC`, `ALAC`, and `WAV` audio options;
     - Stream mapping follows the input's actual streams (read with ffprobe): a simple file with one video and one audio stream gets a plain command without extra `-map` options, and the encoder always targets the main video stream, even when cover art comes first;
     - Picture-based subtitles (PGS, VobSub, DVB) are left out of MP4 / MOV outputs instead of failing the conversion;
@@ -29,7 +31,7 @@
     - At the very end of the trim slider, the frame preview shows the last frame when the audio runs longer than the video.
 - **Batch Converter**:
     - Drag-and-drop now supports folders (scanned recursively) as well as individual video files;
-    - Added **Save in original folder** option and compact path display for long output folders;
+    - Added **Save in original folder** option, right-click on **Output Folder** to open it in Explorer, and compact path display for long output folders;
     - An applied custom command now gets each file's input and output, instead of running the same command for every file;
     - Removing files during a batch no longer marks the wrong file or skips one;
     - A batch and **Play 10s Preview** can no longer run at the same time;

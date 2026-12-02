@@ -1,0 +1,12 @@
+{
+    "encoder_hwaccel": "qsv",
+    "fps_option": "source",
+    "fps_mode": "auto",
+    "video_format_option": "source",
+    "precise_trim": false,
+    "additional_options": "-r 15",
+    "additional_filter_options": "vpp_qsv=w=1280:h=-1",
+    "selected_preset": "custom",
+    "custom_preset_selected": "scale/qsv-HD_15fps",
+    "version": "2.0.0"
+}

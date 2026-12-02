@@ -58,6 +58,9 @@ impl QuickFfsyncApp {
         if ffmpeg.is_empty() {
             return self.message(Kind::Error, "Error", "FFmpeg path is not specified.");
         }
+        if self.s.fps_option == "custom" && self.s.custom_fps.trim().is_empty() {
+            return self.message(Kind::Error, "Error", "Please specify custom FPS.");
+        }
         let audio = if self.s.audio_option == "disable" {
             None
         } else {
@@ -242,6 +245,12 @@ mod tests {
         let mut app = QuickFfsyncApp::default();
         app.toggle_recording(&ctx);
         assert_eq!(app.dialog.take().unwrap().1.message, "FFmpeg path is not specified.");
+
+        let mut app = recorder_app();
+        app.s.fps_option = "custom".into();
+        app.s.custom_fps = "  ".into();
+        app.toggle_recording(&ctx);
+        assert_eq!(app.dialog.take().unwrap().1.message, "Please specify custom FPS.");
 
         let mut app = recorder_app();
         app.s.audio_option = "custom".into();

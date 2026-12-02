@@ -377,15 +377,33 @@ mod tests {
         assert_eq!(parse_root_stem("[] cool"), (String::new(), "[] cool".into()));
     }
 
-    /// Every shipped preset in `presets/` loads and applies cleanly (unknown keys like
-    /// `cuda_output_format` are ignored, `version` is not overwritten, empty strings keep defaults).
+    /// Every shipped preset in `presets/` loads and applies cleanly (`version` is not
+    /// overwritten, empty strings keep defaults, no stale `cuda_output_format` remains),
+    /// and builds a valid FFmpeg command.
     #[test]
     fn shipped_presets_apply_every_value() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
         let items = list(&dir);
-        assert_eq!(items.len(), 10, "expected the 10 shipped presets");
+        assert!(items.len() >= 24, "expected expanded shipped presets, found {}", items.len());
+        assert!(items.iter().all(|i| i.group != "shaders"), "shaders folder must be excluded from preset items");
+        assert!(items.iter().any(|i| i.id == "vfx/superview_stretch"), "vfx/superview_stretch preset must be present");
+        let shader_path = dir.join("shaders").join("superview.glsl");
+        assert!(shader_path.is_file(), "superview.glsl must exist in presets/shaders");
+
+        let job = crate::core::command::Job {
+            ffmpeg: "ffmpeg",
+            input: "in.mp4",
+            output: "out.mp4",
+            additional_enabled: false,
+            streams: None,
+        };
         for item in items {
             let preset = load(&dir, &item.id).unwrap_or_else(|e| panic!("{}: {e}", item.id));
+            assert!(
+                !preset.contains_key("cuda_output_format"),
+                "{} still carries stale cuda_output_format",
+                item.id
+            );
             let mut s = Settings::default();
             s.apply_json(&preset);
             let applied = s.to_json();
@@ -393,7 +411,7 @@ mod tests {
                 let expected = match value {
                     _ if matches!(
                         key.as_str(),
-                        "version" | "ffmpeg_path" | "batch_output_folder" | "batch_same_folder" | "cuda_output_format"
+                        "version" | "ffmpeg_path" | "batch_output_folder" | "batch_same_folder"
                     ) => continue,
                     Value::String(v) if v.is_empty() => continue,
                     Value::Number(n) => Value::String(n.to_string()),
@@ -401,6 +419,9 @@ mod tests {
                 };
                 assert_eq!(applied.get(key), Some(&expected), "{}: {key}", item.id);
             }
+            let cmd = crate::core::command::build(&s, &job)
+                .unwrap_or_else(|e| panic!("{}: command build failed: {e}", item.id));
+            assert!(!cmd.is_empty());
         }
     }
 }

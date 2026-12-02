@@ -175,6 +175,13 @@ pub fn append_audio(cmd: &mut Vec<String>, s: &Settings) -> Result<(), String> {
     Ok(())
 }
 
+/// First `-vf` stage already operates on QSV surfaces (`vpp_qsv`, `scale_qsv`, ...).
+fn starts_on_qsv_surface(vf: &str) -> bool {
+    let first = vf.split(',').next().unwrap_or("").trim();
+    let name = first.split(['=', ':']).next().unwrap_or("").trim();
+    name.ends_with("_qsv")
+}
+
 /// `_build_ffmpeg_command(preview=False)` for the GUI settings (QSV).
 pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
     if job.ffmpeg.is_empty() {
@@ -237,11 +244,13 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
         has_video_filters = true;
     }
 
+    let mut has_pix_fmt = false;
     if job.additional_enabled && !add_opts.is_empty() {
         let tokens: Vec<&str> = add_opts.split_whitespace().collect();
         for (i, tok) in tokens.iter().enumerate() {
             if *tok == "-pix_fmt:v" {
                 has_video_filters = true;
+                has_pix_fmt = true;
                 match tokens.get(i + 1).copied() {
                     Some("nv12") => hwaccel_output_format = "nv12",
                     Some("p010le") => hwaccel_output_format = "p010le",
@@ -250,7 +259,9 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
             }
         }
     }
-    if has_video_filters && hwaccel_output_format == "qsv" {
+    let keep_qsv_surfaces =
+        fps == "source" && width == "source" && !has_pix_fmt && starts_on_qsv_surface(extra_vf);
+    if has_video_filters && hwaccel_output_format == "qsv" && !keep_qsv_surfaces {
         hwaccel_output_format = "nv12";
     }
 
@@ -702,6 +713,20 @@ mod tests {
         };
         let cmd_8 = build(&eightbit, &Job { additional_enabled: true, streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
         assert!(cmd_8.contains("-hwaccel_output_format:v nv12"), "{cmd_8}");
+
+        // Pure QSV filter chains (vpp_qsv/scale_qsv) keep `-hwaccel_output_format:v qsv`
+        let qsv_scale = Settings {
+            encoder_hwaccel: "qsv".into(),
+            additional_filter_options: "vpp_qsv=w=1920:h=-1,hwdownload,format=nv12".into(),
+            ..Default::default()
+        };
+        let cmd_qsv = build(&qsv_scale, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd_qsv.contains("-hwaccel_output_format:v qsv"), "{cmd_qsv}");
+
+        // Prepending CPU filters (e.g. GUI FPS/Scale) still downloads to `nv12` first
+        let mixed = Settings { fps_option: "60".into(), ..qsv_scale };
+        let cmd_mixed = build(&mixed, &Job { streams: Some(&streams), ..job("o.mp4") }).unwrap().join(" ");
+        assert!(cmd_mixed.contains("-hwaccel_output_format:v nv12"), "{cmd_mixed}");
     }
 
     #[test]
