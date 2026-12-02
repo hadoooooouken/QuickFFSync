@@ -5,6 +5,8 @@ use eframe::egui::{
     self, Align, Align2, FontId, Layout, Margin, Rect, ScrollArea, TextEdit, Ui, Vec2,
     ViewportBuilder, ViewportCommand, ViewportId, vec2,
 };
+
+mod batch;
 use crate::config::{
     presets,
     settings::{self, Settings, VideoCodec},
@@ -119,6 +121,8 @@ enum Action {
     DeletePreset(String),
     /// Warning before falling back to Save As
     ThenSavePresetAs,
+    /// Stream layout warning of the Batch Converter
+    StartBatch,
 }
 
 /// Help topics hooked for Phase 8 (`?` buttons in Additional Options).
@@ -231,6 +235,8 @@ pub struct QuickFfsyncApp {
     task: Option<Task>,
     /// Temp clips of the last 10 s preview, deleted before the next one and on exit.
     preview_files: Vec<PathBuf>,
+    /// The Batch Converter's files and window; its conversions run as `task`.
+    batch: batch::Batch,
 
     dialog: Option<(ViewportId, Dialog<Action>)>,
     icon: Arc<egui::IconData>,
@@ -280,6 +286,7 @@ impl Default for QuickFfsyncApp {
 
             task: None,
             preview_files: Vec::new(),
+            batch: batch::Batch::default(),
 
             dialog: None,
             icon: Arc::new(egui::IconData::default()),
@@ -453,11 +460,11 @@ impl QuickFfsyncApp {
         if let Some(outcome) = dialog.show(ui)
             && let Some((_, dialog)) = self.dialog.take()
         {
-            self.on_dialog(dialog.action, outcome);
+            self.on_dialog(dialog.action, outcome, ui.ctx());
         }
     }
 
-    fn on_dialog(&mut self, action: Action, outcome: Outcome) {
+    fn on_dialog(&mut self, action: Action, outcome: Outcome, ctx: &egui::Context) {
         match (action, outcome) {
             (Action::SavePresetAs, Outcome::Accepted(name)) => {
                 let raw = name.trim();
@@ -487,6 +494,7 @@ impl QuickFfsyncApp {
             (Action::OverwritePreset(name), Outcome::Accepted(_)) => self.finish_save_as(name),
             (Action::DeletePreset(name), Outcome::Accepted(_)) => self.finish_delete(name),
             (Action::ThenSavePresetAs, _) => self.save_preset_as(),
+            (Action::StartBatch, Outcome::Accepted(_)) => self.run_batch(ctx),
             _ => {}
         }
     }
@@ -1046,12 +1054,15 @@ impl QuickFfsyncApp {
 
     // -- Running ffmpeg ------------------------------------------------------
 
-    /// Convert / Cancel / Resume.
+    /// Convert / Batch Convert / Cancel / Resume. With files in the Batch Converter,
+    /// Convert runs them.
     fn toggle_conversion(&mut self, ctx: &egui::Context) {
         match &self.task {
             Some(Task { kind: TaskKind::Convert { .. }, paused: true, .. }) => self.resume_conversion(),
+            Some(Task { kind: TaskKind::Convert { .. }, .. }) if self.batch.running() => self.cancel_batch(),
             Some(Task { kind: TaskKind::Convert { .. }, runner, .. }) => runner.cancel(),
             Some(_) => self.message(Kind::Error, "Error", "Please wait until preview creation completes"),
+            None if !self.batch.files.is_empty() => self.start_batch(ctx),
             None => self.start_conversion(ctx),
         }
     }
@@ -1098,7 +1109,8 @@ impl QuickFfsyncApp {
             return;
         }
         task.paused = true;
-        self.status_message = "Conversion paused".to_owned();
+        let text = if self.batch.running() { "Batch conversion paused" } else { "Conversion paused" };
+        self.status_message = text.to_owned();
         self.taskbar(Taskbar::Paused);
     }
 
@@ -1138,6 +1150,9 @@ impl QuickFfsyncApp {
         match &self.task {
             Some(Task { kind: TaskKind::Preview { .. }, runner, .. }) => return runner.cancel(),
             Some(_) => return self.message(Kind::Error, "Error", "Please wait until current process completes"),
+            None if self.batch.checking => {
+                return self.message(Kind::Error, "Error", "Please wait until current process completes");
+            }
             None => {}
         }
         if self.s.trim_streamcopy {
@@ -1183,7 +1198,7 @@ impl QuickFfsyncApp {
                 Event::Line { step, text } => self.task_line(step, text, ctx),
                 Event::Finished(outcome) => {
                     if let Some(task) = self.task.take() {
-                        self.task_finished(task.kind, outcome);
+                        self.task_finished(task.kind, outcome, ctx);
                     }
                 }
             }
@@ -1209,13 +1224,17 @@ impl QuickFfsyncApp {
             let fraction = progress::fraction(time, total);
             self.progress = Some(fraction);
             if matches!(task.kind, TaskKind::Convert { .. }) {
-                self.taskbar(Taskbar::Progress(fraction));
+                self.taskbar(Taskbar::Progress(self.batch.overall_progress(fraction)));
             }
         }
         self.ffmpeg_output = text;
     }
 
-    fn task_finished(&mut self, kind: TaskKind, outcome: process::Outcome) {
+    fn task_finished(&mut self, kind: TaskKind, outcome: process::Outcome, ctx: &egui::Context) {
+        // The batch's progress bar stays up until its last file is done
+        if self.batch.running() {
+            return self.batch_file_finished(outcome.exit, ctx);
+        }
         self.progress = None;
         self.ffmpeg_output.clear();
         match kind {
@@ -1345,11 +1364,7 @@ impl QuickFfsyncApp {
         self.cleanup_preview_files();
     }
 
-    // -- Hooks for Phases 6–8 ------------------------------------------------
-
-    fn open_batch_converter(&mut self, _ctx: &egui::Context) {
-        self.status_message = "Batch Converter will be wired in Phase 6.".to_owned();
-    }
+    // -- Hooks for Phases 7–8 ------------------------------------------------
 
     fn toggle_recording(&mut self, ctx: &egui::Context) {
         self.start_recording(ctx);
@@ -2151,6 +2166,7 @@ impl QuickFfsyncApp {
         let (text, kind) = match &self.task {
             Some(Task { kind: TaskKind::Convert { .. }, paused: true, .. }) => ("Resume", ButtonKind::Orange),
             Some(Task { kind: TaskKind::Convert { .. }, .. }) => ("Cancel", ButtonKind::Red),
+            _ if !self.batch.files.is_empty() => ("Batch Convert", ButtonKind::Accent),
             _ => ("Convert", ButtonKind::Accent),
         };
         let convert = place(ui, r, |ui| bold_button(ui, r.size(), text, kind));
@@ -2196,6 +2212,7 @@ impl QuickFfsyncApp {
             self.durations.get(self.ffprobe.as_deref(), &self.input_file, ctx);
             self.input_streams.get(self.ffprobe.as_deref(), &self.input_file, ctx);
         }
+        self.probe_batch_files(ctx);
         if let Some(file) = &self.trim_end_follows {
             match self.durations.get(self.ffprobe.as_deref(), file, ctx) {
                 Some(Duration::Pending) => {}
@@ -2352,6 +2369,7 @@ impl eframe::App for QuickFfsyncApp {
                 self.command_window_ui(ui)
             });
         }
+        self.show_batch_window(&ctx);
     }
 }
 
@@ -2910,5 +2928,38 @@ mod tests {
         app.input_streams.set("clip.mp4", probe::Probed::Known(Arc::new(streams)));
         let cmd = app.preview_command().unwrap().join(" ");
         assert!(!cmd.contains("-map"), "simple 1V+1A input omits -map: {cmd}");
+    }
+
+    #[test]
+    fn loading_custom_preset_preserves_batch_settings() {
+        let dir = std::env::temp_dir().join(format!("quickffsync-preset-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let preset_settings = Settings {
+            batch_same_folder: false,
+            batch_output_folder: r"Z:\other".into(),
+            batch_change_container: false,
+            batch_output_container: "mp4".into(),
+            ..Default::default()
+        };
+        presets::save(&dir, "video/test_batch_keep", &preset_settings).unwrap();
+
+        let mut app = QuickFfsyncApp {
+            presets_dir: dir.clone(),
+            s: Settings {
+                batch_same_folder: true,
+                batch_output_folder: r"D:\my_batch".into(),
+                batch_change_container: true,
+                batch_output_container: "mkv".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.load_custom_preset("video/test_batch_keep");
+        assert!(app.s.batch_same_folder);
+        assert_eq!(app.s.batch_output_folder, r"D:\my_batch");
+        assert!(app.s.batch_change_container);
+        assert_eq!(app.s.batch_output_container, "mkv");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
