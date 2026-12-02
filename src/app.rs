@@ -144,6 +144,19 @@ enum TaskKind {
 struct Task {
     kind: TaskKind,
     runner: Runner,
+    /// Suspended by a right click on Convert (`is_paused`).
+    paused: bool,
+}
+
+/// Taskbar button overlay updates (`TaskbarProgress`).
+enum Taskbar {
+    /// Green, empty
+    Start,
+    Progress(f32),
+    Paused,
+    Resumed,
+    Error,
+    Clear,
 }
 
 /// The window height with every section closed.
@@ -221,6 +234,10 @@ pub struct QuickFfsyncApp {
 
     dialog: Option<(ViewportId, Dialog<Action>)>,
     icon: Arc<egui::IconData>,
+    #[cfg(windows)]
+    taskbar: Option<crate::win32::taskbar::TaskbarProgress>,
+    #[cfg(windows)]
+    tray: Option<crate::win32::tray::Tray>,
 
     // Status display
     pub status_message: String,
@@ -266,6 +283,10 @@ impl Default for QuickFfsyncApp {
 
             dialog: None,
             icon: Arc::new(egui::IconData::default()),
+            #[cfg(windows)]
+            taskbar: None,
+            #[cfg(windows)]
+            tray: None,
 
             status_message: "Ready for conversion".to_owned(),
             ffmpeg_output: String::new(),
@@ -376,6 +397,12 @@ impl QuickFfsyncApp {
             icon: Arc::new(crate::window_icon()),
             ..Self::default()
         };
+        #[cfg(windows)]
+        {
+            app.taskbar = crate::win32::hwnd(cc).and_then(crate::win32::taskbar::TaskbarProgress::new);
+            let ctx = cc.egui_ctx.clone();
+            app.tray = crate::win32::tray::Tray::start(move || ctx.request_repaint());
+        }
         if let Some(ffmpeg) = probe::find_executable("ffmpeg.exe") {
             app.s.ffmpeg_path = ffmpeg.to_string_lossy().into_owned();
         }
@@ -1019,10 +1046,11 @@ impl QuickFfsyncApp {
 
     // -- Running ffmpeg ------------------------------------------------------
 
-    /// Convert / Cancel.
+    /// Convert / Cancel / Resume.
     fn toggle_conversion(&mut self, ctx: &egui::Context) {
         match &self.task {
-            Some(Task { kind: TaskKind::Convert { .. }, runner }) => runner.cancel(),
+            Some(Task { kind: TaskKind::Convert { .. }, paused: true, .. }) => self.resume_conversion(),
+            Some(Task { kind: TaskKind::Convert { .. }, runner, .. }) => runner.cancel(),
             Some(_) => self.message(Kind::Error, "Error", "Please wait until preview creation completes"),
             None => self.start_conversion(ctx),
         }
@@ -1047,18 +1075,68 @@ impl QuickFfsyncApp {
             .cloned()
             .unwrap_or_default();
         self.progress = Some(0.0);
+        self.taskbar(Taskbar::Start);
         self.status_message = "Conversion in progress...".to_owned();
         self.ffmpeg_output = "Starting conversion...".to_owned();
         let runner = Runner::start(vec![args.clone()], ctx);
-        self.task = Some(Task { kind: TaskKind::Convert { input, args }, runner });
+        self.task = Some(Task { kind: TaskKind::Convert { input, args }, runner, paused: false });
     }
 
-    fn toggle_pause(&mut self) {}
+    /// Right click on Convert.
+    fn toggle_pause(&mut self) {
+        match &self.task {
+            Some(Task { kind: TaskKind::Convert { .. }, paused: true, .. }) => self.resume_conversion(),
+            Some(Task { kind: TaskKind::Convert { .. }, .. }) => self.pause_conversion(),
+            _ => {}
+        }
+    }
+
+    fn pause_conversion(&mut self) {
+        let Some(task) = &mut self.task else { return };
+        #[cfg(windows)]
+        if !task.runner.pause() {
+            return;
+        }
+        task.paused = true;
+        self.status_message = "Conversion paused".to_owned();
+        self.taskbar(Taskbar::Paused);
+    }
+
+    fn resume_conversion(&mut self) {
+        let Some(task) = &mut self.task else { return };
+        #[cfg(windows)]
+        if !task.runner.resume() {
+            return;
+        }
+        task.paused = false;
+        self.status_message = "Conversion in progress...".to_owned();
+        self.taskbar(Taskbar::Resumed);
+    }
+
+    fn taskbar(&self, update: Taskbar) {
+        #[cfg(windows)]
+        if let Some(taskbar) = &self.taskbar {
+            use crate::win32::taskbar::State;
+            match update {
+                Taskbar::Start => {
+                    taskbar.set_state(State::Normal);
+                    taskbar.set_progress(0.0);
+                }
+                Taskbar::Progress(fraction) => taskbar.set_progress(fraction),
+                Taskbar::Paused => taskbar.set_state(State::Paused),
+                Taskbar::Resumed => taskbar.set_state(State::Normal),
+                Taskbar::Error => taskbar.set_state(State::Error),
+                Taskbar::Clear => taskbar.set_state(State::Off),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = update;
+    }
 
     /// Play 10s Preview / Cancel Preview.
     fn toggle_preview(&mut self, ctx: &egui::Context) {
         match &self.task {
-            Some(Task { kind: TaskKind::Preview { .. }, runner }) => return runner.cancel(),
+            Some(Task { kind: TaskKind::Preview { .. }, runner, .. }) => return runner.cancel(),
             Some(_) => return self.message(Kind::Error, "Error", "Please wait until current process completes"),
             None => {}
         }
@@ -1095,7 +1173,7 @@ impl QuickFfsyncApp {
         self.ffmpeg_output = "Starting preview encoding...".to_owned();
         self.progress = Some(0.0);
         let runner = Runner::start(vec![clip.copy, clip.encode], ctx);
-        self.task = Some(Task { kind: TaskKind::Preview { encoded: clip.encoded }, runner });
+        self.task = Some(Task { kind: TaskKind::Preview { encoded: clip.encoded }, runner, paused: false });
     }
 
     fn poll_task(&mut self, ctx: &egui::Context) {
@@ -1130,6 +1208,9 @@ impl QuickFfsyncApp {
         if let (Some(time), Some(total)) = (progress::time(&text), total) {
             let fraction = progress::fraction(time, total);
             self.progress = Some(fraction);
+            if matches!(task.kind, TaskKind::Convert { .. }) {
+                self.taskbar(Taskbar::Progress(fraction));
+            }
         }
         self.ffmpeg_output = text;
     }
@@ -1144,15 +1225,18 @@ impl QuickFfsyncApp {
     }
 
     fn conversion_finished(&mut self, outcome: process::Outcome) {
+        let failed = matches!(outcome.exit, Exit::Failed(_) | Exit::SpawnFailed(_));
         match outcome.exit {
             Exit::Success => {
                 self.status_message = "Conversion complete!".to_owned();
                 #[cfg(windows)]
                 crate::win32::beep();
+                self.taskbar(Taskbar::Clear);
             }
             Exit::Cancelled => {
                 self.status_message = "Conversion cancelled by user".to_owned();
                 self.message(Kind::Info, "Cancelled", "Conversion was cancelled");
+                self.taskbar(Taskbar::Clear);
             }
             Exit::Failed(code) => {
                 self.status_message = "Conversion error!".to_owned();
@@ -1174,6 +1258,9 @@ impl QuickFfsyncApp {
                     "An unexpected error occurred during conversion",
                 );
             }
+        }
+        if failed {
+            self.taskbar(Taskbar::Error);
         }
     }
 
@@ -1264,9 +1351,17 @@ impl QuickFfsyncApp {
         self.status_message = "Batch Converter will be wired in Phase 6.".to_owned();
     }
 
-    fn toggle_recording(&mut self, _ctx: &egui::Context) {
+    fn toggle_recording(&mut self, ctx: &egui::Context) {
+        self.start_recording(ctx);
+    }
+
+    /// Alt+F8 and the tray's Start Recording (wired in Phase 7).
+    fn start_recording(&mut self, _ctx: &egui::Context) {
         self.status_message = "Screen Recording will be wired in Phase 7.".to_owned();
     }
+
+    /// Alt+F9 and the tray's Stop Recording (wired in Phase 7).
+    fn stop_recording(&mut self, _ctx: &egui::Context) {}
 
     fn toggle_vmaf(&mut self, _ctx: &egui::Context) {
         self.status_message = "VMAF analysis will be wired in Phase 8.".to_owned();
@@ -2054,6 +2149,7 @@ impl QuickFfsyncApp {
         ui.add_space(10.0);
         let r = row(ui, h);
         let (text, kind) = match &self.task {
+            Some(Task { kind: TaskKind::Convert { .. }, paused: true, .. }) => ("Resume", ButtonKind::Orange),
             Some(Task { kind: TaskKind::Convert { .. }, .. }) => ("Cancel", ButtonKind::Red),
             _ => ("Convert", ButtonKind::Accent),
         };
@@ -2092,6 +2188,7 @@ impl QuickFfsyncApp {
     /// other settings.
     fn update_state(&mut self, ctx: &egui::Context) {
         self.poll_task(ctx);
+        self.poll_tray(ctx);
         self.durations.poll();
         self.input_streams.poll();
         // Probe the current input (size estimate, trim slider, stream mapping)
@@ -2110,6 +2207,29 @@ impl QuickFfsyncApp {
             }
         }
         self.autosave(ctx);
+    }
+
+    /// Tray menu and hotkey commands.
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            use crate::win32::tray::Command;
+            let commands = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
+            for command in commands {
+                match command {
+                    Command::Open => {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    // Closes like the title bar's X, so `on_exit` cleans up
+                    Command::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Command::StartRecording => self.start_recording(ctx),
+                    Command::StopRecording => self.stop_recording(ctx),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
     }
 
     /// Restarts the save delay on every settings change and saves once it runs out.
@@ -2143,9 +2263,15 @@ impl eframe::App for QuickFfsyncApp {
     fn on_exit(&mut self) {
         self.stop_processes();
         self.save_settings();
+        #[cfg(windows)]
+        {
+            self.tray = None;
+            self.taskbar = None;
+        }
     }
 
-    /// Runs before every frame and also while the window is minimized.
+    /// Runs before every frame and also while the window is minimized, so ffmpeg
+    /// progress, the taskbar overlay and tray commands keep going then.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_state(ctx);
     }
@@ -2674,6 +2800,42 @@ mod tests {
         assert_eq!(app.status_message, "Error: ffmpeg.exe not found.");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn right_click_on_convert_pauses_and_resumes() {
+        let ctx = egui::Context::default();
+        let ping = "ping -n 30 127.0.0.1".split(' ').map(str::to_owned).collect();
+        let mut app = QuickFfsyncApp { custom_command: Some(ping), ..Default::default() };
+        app.toggle_conversion(&ctx);
+        // Wait until ping runs (its first line arrived)
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.ffmpeg_output == "Starting conversion..." && Instant::now() < deadline {
+            app.poll_task(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let h = dimensions::BIG_BUTTON_HEIGHT;
+        let convert = egui::pos2(100.0, h + 10.0 + h / 2.0);
+        let paused = |app: &QuickFfsyncApp| app.task.as_ref().expect("still converting").paused;
+
+        click_in(&mut app, convert, true, QuickFfsyncApp::bottom_bar);
+        assert!(paused(&app));
+        assert_eq!(app.status_message, "Conversion paused");
+        // A left click on "Resume" resumes instead of cancelling
+        click_in(&mut app, convert, false, QuickFfsyncApp::bottom_bar);
+        assert!(!paused(&app));
+        assert_eq!(app.status_message, "Conversion in progress...");
+        click_in(&mut app, convert, true, QuickFfsyncApp::bottom_bar);
+        click_in(&mut app, convert, true, QuickFfsyncApp::bottom_bar);
+        assert!(!paused(&app), "a second right click resumes");
+
+        click_in(&mut app, convert, false, QuickFfsyncApp::bottom_bar);
+        finish_task(&mut app, &ctx);
+        assert_eq!(app.status_message, "Conversion cancelled by user");
+        // Right click with nothing running does nothing
+        click_in(&mut app, convert, true, QuickFfsyncApp::bottom_bar);
+        assert!(app.task.is_none());
+    }
+
     #[test]
     fn preview_and_play_check_their_inputs() {
         let ctx = egui::Context::default();
@@ -2712,7 +2874,7 @@ mod tests {
         let mut app = QuickFfsyncApp {
             progress: Some(0.0),
             preview_files: vec![dummy_clip.clone(), dummy_enc.clone()],
-            task: Some(Task { kind: TaskKind::Preview { encoded: dummy_enc.clone() }, runner }),
+            task: Some(Task { kind: TaskKind::Preview { encoded: dummy_enc.clone() }, runner, paused: false }),
             ..Default::default()
         };
 

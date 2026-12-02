@@ -1,6 +1,9 @@
 //! Thin Win32 helpers.
 
 pub mod process_tree;
+pub mod suspend;
+pub mod taskbar;
+pub mod tray;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
