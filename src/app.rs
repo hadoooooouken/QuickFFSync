@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 mod batch;
+mod record;
 use crate::config::{
     presets,
     settings::{self, Settings, VideoCodec},
@@ -233,6 +234,8 @@ pub struct QuickFfsyncApp {
 
     /// The running conversion or preview.
     task: Option<Task>,
+    /// The screen recording, until it is saved; runs alongside `task`.
+    recording: Option<record::Recording>,
     /// Temp clips of the last 10 s preview, deleted before the next one and on exit.
     preview_files: Vec<PathBuf>,
     /// The Batch Converter's files and window; its conversions run as `task`.
@@ -240,6 +243,8 @@ pub struct QuickFfsyncApp {
 
     dialog: Option<(ViewportId, Dialog<Action>)>,
     icon: Arc<egui::IconData>,
+    /// When the window minimizes after a recording started.
+    minimize_due: Option<Instant>,
     #[cfg(windows)]
     taskbar: Option<crate::win32::taskbar::TaskbarProgress>,
     #[cfg(windows)]
@@ -285,11 +290,13 @@ impl Default for QuickFfsyncApp {
             command_window: None,
 
             task: None,
+            recording: None,
             preview_files: Vec::new(),
             batch: batch::Batch::default(),
 
             dialog: None,
             icon: Arc::new(egui::IconData::default()),
+            minimize_due: None,
             #[cfg(windows)]
             taskbar: None,
             #[cfg(windows)]
@@ -1348,8 +1355,10 @@ impl QuickFfsyncApp {
         }
     }
 
-    /// On exit: stops the running ffmpeg and any other ffmpeg / ffprobe we started.
+    /// On exit: saves a running recording, stops the running ffmpeg and any other
+    /// ffmpeg / ffprobe we started.
     fn stop_processes(&mut self) {
+        self.finish_recording();
         if let Some(task) = self.task.take() {
             task.runner.stop(STOP_TIMEOUT);
         }
@@ -1364,19 +1373,7 @@ impl QuickFfsyncApp {
         self.cleanup_preview_files();
     }
 
-    // -- Hooks for Phases 7–8 ------------------------------------------------
-
-    fn toggle_recording(&mut self, ctx: &egui::Context) {
-        self.start_recording(ctx);
-    }
-
-    /// Alt+F8 and the tray's Start Recording (wired in Phase 7).
-    fn start_recording(&mut self, _ctx: &egui::Context) {
-        self.status_message = "Screen Recording will be wired in Phase 7.".to_owned();
-    }
-
-    /// Alt+F9 and the tray's Stop Recording (wired in Phase 7).
-    fn stop_recording(&mut self, _ctx: &egui::Context) {}
+    // -- Hooks for Phase 8 ---------------------------------------------------
 
     fn toggle_vmaf(&mut self, _ctx: &egui::Context) {
         self.status_message = "VMAF analysis will be wired in Phase 8.".to_owned();
@@ -2133,7 +2130,7 @@ impl QuickFfsyncApp {
             ("Play Output File", ButtonKind::Secondary),
             preview,
             ("Batch Convert", ButtonKind::Secondary),
-            ("Screen Record", ButtonKind::Secondary),
+            self.record_button(),
         ];
         let mut clicked = None;
         let mut vmaf = false;
@@ -2204,6 +2201,8 @@ impl QuickFfsyncApp {
     /// other settings.
     fn update_state(&mut self, ctx: &egui::Context) {
         self.poll_task(ctx);
+        self.poll_recording(ctx);
+        self.minimize_when_due(ctx);
         self.poll_tray(ctx);
         self.durations.poll();
         self.input_streams.poll();

@@ -135,7 +135,6 @@ impl Tray {
     }
 
     /// `show_balloon`: a notification from the tray icon.
-    #[allow(dead_code)] // Wired for screen recording in Phase 7
     pub fn balloon(&self, title: &str, message: &str) {
         let mut nid = self.icon.data();
         nid.uFlags |= NIF_INFO;
