@@ -154,7 +154,7 @@ spline = Visually best in theory (slowest)
 #AUDIO SETTINGS
 
 #Audio Options
-disable, source, AAC 96k, AAC 160k, AAC 256k, custom
+disable, source, AAC 96k, AAC 160k, AAC 256k, Opus 96, Opus 160, Opus 256, MP3 320, FLAC, ALAC, WAV, custom
 
 Controls audio processing and encoding:
 disable = Remove audio track completely
@@ -162,7 +162,10 @@ source = Copy original audio without re-encoding (fastest)
 AAC 96k = Encode to AAC at 96 kbps (small file size)
 AAC 160k = Encode to AAC at 160 kbps (good balance)
 AAC 256k = Encode to AAC at 256 kbps (high quality)
-custom = Manually specify bitrate in kbps
+Opus 96 / 160 / 256 = Encode to Opus at 96 / 160 / 256 kbps
+MP3 320 = Encode to MP3 at 320 kbps (CBR)
+FLAC / ALAC / WAV = Lossless audio encoding (FLAC, Apple Lossless, or PCM WAV)
+custom = Manually specify AAC bitrate in kbps
 
 #Audio Bitrate Quality Guide
 96k = Acceptable quality for speech podcasts
@@ -353,6 +356,7 @@ The Batch Convert feature allows you to process multiple video files in sequence
 
 #Output Folder
 - Set a specific destination folder for all batch-converted files. 
+- Enable "Save in original folder" to save each output file beside its input file instead.
 - This setting is persistent and automatically saved in your configuration.
 - Click "Output Folder" button to select a directory or right-click to open it in Explorer.
 
@@ -363,7 +367,7 @@ The Batch Convert feature allows you to process multiple video files in sequence
 
 #Adding Files
 - Click "Add Files" to select multiple video files.
-- Drag and drop video files directly into the Batch Converter window.
+- Drag and drop video files or entire folders (scanned recursively) directly into the Batch Converter window.
 - Supported formats: MP4, MKV, AVI, MOV, FLV, WMV, WEBM, etc.
 
 #File List Management
@@ -380,8 +384,8 @@ The Batch Convert feature allows you to process multiple video files in sequence
 
 #Output Files
 - Output files are automatically named using the pattern: [original_name]_[codec]_custom.[extension]
-- Codec suffix: _hevc, _h264, or _av1 based on selected video codec.
-- Saved in the specified Output Folder, or the same directory as input files if no folder is set.
+- Codec suffix: _hevc, _h264, _av1, or _vp9 based on selected video codec.
+- Saved in each input's directory (when "Save in original folder" is checked), in the specified Output Folder, or the same directory as input files if no folder is set.
 
 #Batch Converter Window Features
 - Real-time status updates for each file.
@@ -418,7 +422,7 @@ The Streams tool allows you to bypass this limitation, enabling you to keep mult
 **Important**: Unlike standard FFmpeg, this application is configured to include ALL streams from the source file by default. The Streams Selection tool is used when you want to EXCLUDE specific tracks or pick exactly what you need.
 
 #Streams Button
-- Opens the Stream Selection window.
+- Opens the Stream Selection window (uses the first file in Batch Converter if Input File is empty).
 - Displays all detected streams with detailed metadata (codec, language, channels, resolution, etc.).
 - Allows manual selection of tracks via checkboxes.
 - When you select streams manually, the application adds the necessary -map flags to ensure FFmpeg includes exactly what you chose.
@@ -448,18 +452,17 @@ The Screen Record feature allows you to capture Windows Desktop
 - Recording continues in background while window is minimized
 
 #System Tray Integration
-- During recording, an icon appears in the system tray
-- Right-click the tray icon to access a context menu with "Stop Recording" option
-- Allows stopping recording without restoring the main window
-- Tray icon disappears automatically when recording stops
+- QuickFFSync keeps a tray icon while running for quick recording control
+- Right-click the tray icon to access "Start Recording (Alt + F8)", "Stop Recording (Alt + F9)", "Open QuickFFSync", and "Exit"
+- Double-click the tray icon to restore the main window
 
 #Global Hotkey
-- Press Alt+F9 to instantly stop screen recording from anywhere
+- Press Alt+F8 to start and Alt+F9 to stop screen recording from anywhere
 - Works even when the application window is minimized or in the background
 
 #Output Files
 - Default location: Desktop folder
-- Automatic filename: screen_record-DD_MM_YY-HH_MM.[extension]
+- Automatic filename: screen_record-DD_MM_YY-HH_MM_SS.[extension]
 - Uses current output file extension settings (.mp4, .mkv, .mov)
 - Preserves current encoding settings (h264 codec, quality, FPS)
 

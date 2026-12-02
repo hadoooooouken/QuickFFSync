@@ -1,5 +1,47 @@
 # QuickFFSync - Changelog
 
+## [2.0.0] - 2026-12-02
+- **Rewritten in Rust**:
+    - QuickFFSync has been rewritten from Python (CustomTkinter) in Rust (egui). The interface, settings and presets stay the same;
+    - The release is a single `QuickFFSync.exe` instead of a folder with dozens of files, and it starts almost instantly. Help texts, fonts and the icon are embedded; the release folder holds `QuickFFSync.exe`, `presets`, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt`;
+    - The window is drawn on the GPU through Vulkan, or DirectX 12 when Vulkan is not available (with Windows WARP software rendering as a fallback);
+    - `qff_settings.json` and presets from 1.3.x load unchanged, and files saved by 2.0.0 can still be read by 1.3.4;
+    - The "Send to" shortcut points straight at `QuickFFSync.exe`; `Send to QuickFFSync.bat` is no longer needed;
+    - The Python sources (`QuickFFSync.py`, `requirements.txt`, `qff-nuitka-build.txt`) and `Send to QuickFFSync.bat` were removed from the repository; 1.3.4 stays available under the `1.3.4` tag.
+- **Conversion**:
+    - Progress of a trimmed conversion is measured against the trimmed range, so it now reaches 100%;
+    - **Play 10s Preview** no longer freezes the window while the clip is cut;
+    - On exit, only FFmpeg and FFprobe processes started by QuickFFSync are closed, not other programs' `ffmpeg.exe`;
+    - The command preview keeps arguments with spaces (e.g. `-metadata title="a b"`) when the command is edited and applied;
+    - Enabling **Copy** in Trimming no longer resets the audio setting to copy;
+    - Loading a preset keeps its profile (e.g. `main10`) instead of resetting it, and keeps **Intelligent Constant Quality** disabled for `VP9`;
+    - Added `MP3 320`, `FLAC`, `ALAC`, and `WAV` audio options;
+    - Stream mapping follows the input's actual streams (read with ffprobe): a simple file with one video and one audio stream gets a plain command without extra `-map` options, and the encoder always targets the main video stream, even when cover art comes first;
+    - Picture-based subtitles (PGS, VobSub, DVB) are left out of MP4 / MOV outputs instead of failing the conversion;
+    - MKV outputs copy subtitles as they are, keep attachments (so ASS subtitles keep their fonts) and leave out cover art.
+- **Interface**:
+    - Wider path fields and a more even layout of the main window;
+    - The scroll bar appears only when needed, and the window never opens taller than the screen;
+    - Custom presets can be organized into category subfolders and searched from the preset menu;
+    - Help and `?` windows open centered on the main window and come to the front when clicked again;
+    - The trim slider's frame preview no longer freezes the window, keeps the video's aspect ratio and works at any display scaling;
+    - Clicking the trim slider (not a handle) moves the nearer handle;
+    - At the very end of the trim slider, the frame preview shows the last frame when the audio runs longer than the video.
+- **Batch Converter**:
+    - Drag-and-drop now supports folders (scanned recursively) as well as individual video files;
+    - Added **Save in original folder** option and compact path display for long output folders;
+    - An applied custom command now gets each file's input and output, instead of running the same command for every file;
+    - Removing files during a batch no longer marks the wrong file or skips one;
+    - A batch and **Play 10s Preview** can no longer run at the same time;
+    - When streams are picked in the Streams window, files with a different stream layout are listed before the batch starts, with a choice to continue;
+    - With no input file in the main window, the **Streams** button opens the first file of the batch list.
+- **Screen Recording**:
+    - **Alt+F8** / tray Start no longer starts a second recording while one is running;
+    - Closing QuickFFSync during a recording now saves it instead of losing it;
+    - The audio stays in sync with the video through silent stretches;
+    - The default output goes to the actual Desktop folder, also when it was moved (e.g. into OneDrive);
+    - Holding a hotkey no longer repeats it, and the tray icon comes back after Explorer restarts.
+
 ## [1.3.4] - 2026-08-08
 - Added Windows taskbar progress for single and batch conversions;
 - Added pause/resume for FFmpeg conversions: right-click **Cancel** to pause, then left-click **Resume** (or right-click again) to continue;

@@ -1,4 +1,3 @@
-QuickFFSync 1.3.4
 Video converter and trimming tool powered by Intel Quick Sync Video acceleration.
 
 Features:
@@ -23,9 +22,11 @@ System Requirements:
 
 Credits:
 • FFmpeg — Multimedia framework
-• CustomTkinter — Modern UI components
-• PIL (Pillow) — Image processing
-• CTkToolTip — Tooltip widget
+• egui / eframe — User interface
+• wgpu — GPU rendering (DirectX 12 / Vulkan)
+• rfd — Native file dialogs
+• serde / serde_json — Settings and presets
+• Roboto — Interface font
 
 Links:
 • GitHub Repository: https://github.com/hadoooooouken/QuickFFSync

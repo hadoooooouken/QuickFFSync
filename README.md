@@ -1,11 +1,11 @@
-![Version](https://img.shields.io/github/v/release/hadoooooouken/QuickFFSync?color=blue&label=Version) ![License](https://img.shields.io/github/license/hadoooooouken/QuickFFSync?color=green) ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white) ![Intel](https://img.shields.io/badge/Intel-QSV-0071C5?logo=intel&logoColor=white)
+![Version](https://img.shields.io/github/v/release/hadoooooouken/QuickFFSync?color=blue&label=Version) [![License](https://img.shields.io/badge/License-MIT%20Modified-green)](LICENSE) ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white) ![Rust](https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-B7410E?logo=rust&logoColor=white) ![Intel](https://img.shields.io/badge/Intel-QSV-0071C5?logo=intel&logoColor=white)
 
 ![qff-mainwindow_start](screenshots/qff-mainwindow_start.png)
 
 # QuickFFSync 🚀
 
-A Python GUI for **FFmpeg** with **Intel Quick Sync hardware encoding** (HEVC / H.264 / AV1 / VP9).  
-It provides a simple dark-themed interface with drag-and-drop support, presets, trimming, previews, and advanced encoder/audio/FPS options – no need to manually write FFmpeg commands.
+A GUI application for **FFmpeg** with **Intel Quick Sync hardware encoding** (HEVC / H.264 / AV1 / VP9).  
+It provides a simple dark-themed interface in a single portable executable (no Python or installer required) with drag-and-drop support, presets, trimming, previews, and advanced encoder/audio/FPS options – no need to manually write FFmpeg commands.
 
 ---
 
@@ -14,7 +14,7 @@ It provides a simple dark-themed interface with drag-and-drop support, presets, 
 - **Drag and drop** video files into the window
 - **Codec support:** HEVC (H.265), H.264, AV1, VP9 via Intel Quick Sync
 - **Bitrate mode** or **Intelligent Constant Quality (ICQ) mode**
-- **Audio settings:** disable, copy, AAC (96k / 160k / 256k) or custom
+- **Audio settings:** disable, copy, AAC (96k / 160k / 256k), Opus (96 / 160 / 256), MP3 320, FLAC, ALAC, WAV, or custom
 - **Advanced encoder options:**
   - Async Depth, Threads, Presets
   - Profiles (main, main10, baseline, high, etc.)
@@ -31,7 +31,7 @@ It provides a simple dark-themed interface with drag-and-drop support, presets, 
   - Add custom FFmpeg options
   - Video filters (speed control, sharpness, saturation, denoise, HDR→SDR, crop, etc.)
   - Audio filters (atempo, loudnorm, volume, etc.)
-- **Presets system** for quick configuration (FHD Fast, FHD Quality, HD Fast, HD Quality)
+- **Presets system** for quick configuration (FHD Fast, FHD Quality, HD Fast, HD Quality, plus searchable custom presets)
 - **10-second preview** encoding with current settings
 - **Estimated output size** (bitrate mode only)
 - **Built-in player buttons:** Play Input, Play Preview, Play Output
@@ -62,65 +62,46 @@ FFmpeg Windows builds links: [Windows builds from gyan.dev](https://www.gyan.dev
 The easiest way to get started is to download the latest release executable (`.exe`) from the [Releases](https://github.com/hadoooooouken/QuickFFSync/releases) page.
 
 1.  Go to the [Releases](https://github.com/hadoooooouken/QuickFFSync/releases) section of this repository.
-2.  Download the `QuickFFSync.exe` file.
-3.  Run the executable.
+2.  Download the release archive and extract it to any folder.
+3.  Run `QuickFFSync.exe`. It is a single executable with no installer; `qff_settings.json` is created next to it, and the `presets` folder beside it holds the presets. Put `ffmpeg.exe` and `ffprobe.exe` in the same folder (or on `PATH`) and they are found automatically.
+
+Settings and preset files are shared with QuickFFSync 1.3.x, so an existing `qff_settings.json` and `presets` folder can be copied over.
 
 #### 2. Run from Source (For Developers) 🔧
 
-If you want to run the application from its Python source code:
+Requires [Rust](https://rustup.rs/) 1.95 or newer with the MSVC toolchain (Visual Studio Build Tools).
 
 1.  **Clone the repository:**
     ```
     git clone https://github.com/hadoooooouken/QuickFFSync.git
     cd QuickFFSync
     ```
-2.  **Install dependencies:**
-    The project uses `customtkinter`, `pillow`, `CTkToolTip`, `pyaudiowpatch`.
-    ```bash
-    pip install customtkinter pillow CTkToolTip pyaudiowpatch
+2.  **Build and run:**
     ```
-3.  **Run the application:**
+    cargo run --release
     ```
-    python QuickFFSync.py
+3.  **Run the tests:**
+    ```
+    cargo test
     ```
 
-### Building Executable (For Developers) 🔧
+### Building a Release (For Developers) 🔧
 
-You can compile the Python script into a standalone Windows executable (`.exe`) using **Nuitka**.
+```
+powershell -ExecutionPolicy Bypass -File build-release.ps1
+```
 
-1.  **Install Nuitka:**
-    ```
-    pip install nuitka
-    ```
-2.  **Build the executable:**
-    Navigate to the project's root directory in your terminal and run the following command:
+This builds `target\release\quickffsync.exe` (size-optimised: LTO, `opt-level = "z"`, stripped, about 8.5 MB) and packs `dist\QuickFFSync-<version>\` (`QuickFFSync.exe`, `presets`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) plus `dist\QuickFFSync-<version>_no_ffmpeg.zip`. The icon, version information, fonts and help texts are embedded in the executable.
 
-    ```
-      python -m nuitka --msvc=latest --lto=yes ^
-      --standalone --windows-console-mode=disable ^
-      --include-package=customtkinter --enable-plugin=tk-inter ^
-      --windows-icon-from-ico="qff.ico" ^
-      --include-data-file=qff.ico=./ ^
-      --include-data-file=qff-help.txt=./qff-help.txt ^
-      --include-data-file=qff-about.txt=./qff-about.txt ^
-      --include-data-file=qff-license.txt=./qff-license.txt ^
-      --include-data-file=nff-license.txt=./LICENSE.txt ^
-      --include-data-dir=presets=./presets ^
-      --product-name="QuickFFSync" ^
-      --product-version="1.3.4" ^
-      --file-version="1.3.4" ^
-      --file-description="QuickFFSync" ^
-      --company-name="Deepseek Enjoyer" ^
-      --copyright="Copyright (C) 2026 hadouken" ^
-      --output-dir=build "QuickFFSync.py"
-    ```
-  The compiled executable will be found in the `build` directory specified by `--output-dir`.
+`THIRD-PARTY-NOTICES.txt` (the licenses of the fonts and Rust crates inside the executable) is generated by [cargo-about](https://github.com/EmbarkStudios/cargo-about) from `about.toml` and `about.hbs`. Install it once with `cargo install --locked cargo-about --features cli`.
+
+Add `-Upx` (and `-UpxPath <path to upx.exe>` if UPX is not on `PATH`) to compress the executable with [UPX](https://upx.github.io/) to about 2.9 MB. The packed executable starts about 0.25 s slower, and some antivirus scanners flag UPX-packed files.
 
 ---
 
 ## Usage 🎥
 
-1.  **Launch the application:** Run the `.exe` file or `QuickFFSync.py`.
+1.  **Launch the application:** Run `QuickFFSync.exe`.
 2.  **Select Input File:** Click the "Browse" button or drag and drop your video file into the designated area.
 3.  **Specify Output File:** Click "Save As" to choose where to save your processed video.
 4.  **Configure Options:**
@@ -143,8 +124,10 @@ You can compile the Python script into a standalone Windows executable (`.exe`) 
    ```
    %APPDATA%\Microsoft\Windows\SendTo
    ```
-2. Modify APP_PATH in "Send to QuickFFSync.bat" script and create shortcut to it here.
-3. You can rename it and set custom icon.
+2. Create a shortcut to `QuickFFSync.exe` in this folder (right-drag `QuickFFSync.exe` into it and choose **Create shortcuts here**).
+3. You can rename the shortcut, e.g. to `QuickFFSync`; it shows QuickFFSync's icon.
+
+The file you right-click is opened as the Input File. The shortcut points straight at the executable: no batch file and no console window are needed (the `Send to QuickFFSync.bat` script of 1.3.x is no longer required).
 
 ---
 
