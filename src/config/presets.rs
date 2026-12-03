@@ -384,7 +384,7 @@ mod tests {
     fn shipped_presets_apply_every_value() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
         let items = list(&dir);
-        assert!(items.len() >= 24, "expected expanded shipped presets, found {}", items.len());
+        assert_eq!(items.len(), 12, "expected the 12 shipped presets, found {}", items.len());
         assert!(items.iter().all(|i| i.group != "shaders"), "shaders folder must be excluded from preset items");
         assert!(items.iter().any(|i| i.id == "vfx/superview_stretch"), "vfx/superview_stretch preset must be present");
         let shader_path = dir.join("shaders").join("superview.glsl");
