@@ -329,7 +329,7 @@ Built-in profiles:
 - Default (Reset), FHD Fast, FHD Quality, HD Fast, HD Quality.
 
 Custom Presets (presets\ folder):
-- Organized into expandable category subfolders (audio, tools, vfx, video); presets in the root folder can use "[group] name.json" to appear under a category.
+- Organized into expandable category subfolders (audio, scale, tools, vfx, video); presets in the root folder can use "[group] name.json" to appear under a category.
 - Use the Search box at the bottom of the Preset menu to filter presets by name or category.
 - Use Save As, Save, and Delete to manage your own presets (use "group/name" in Save As to place a preset into a category).
 

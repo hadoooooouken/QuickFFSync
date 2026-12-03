@@ -16,7 +16,7 @@
     - Enabling **Copy** in Trimming no longer resets the audio setting to copy;
     - Loading a preset keeps its profile (e.g. `main10`) instead of resetting it, and keeps **Intelligent Constant Quality** disabled for `VP9`;
     - Kept `-hwaccel_output_format:v qsv` active for pure QSV filter chains (`vpp_qsv`, `scale_qsv`, `deinterlace_qsv`) when no CPU filters precede them;
-    - Expanded shipped presets with `vfx/superview_stretch` (GoPro SuperView GLSL shader `presets/shaders/superview.glsl`) and `video/netflix_dv_p5_to_sdr`;
+    - Expanded shipped presets with `scale/qsv-*` (`vpp_qsv` hardware scaling/denoise presets), `vfx/superview_stretch` (nonlinear 4:3 → 16:9 GoPro SuperView stretch via `libplacebo` GLSL shader `presets/shaders/superview.glsl`), and `video/netflix_dv_p5_to_sdr` (converts Dolby Vision Profile 5 streams to BT.709 SDR via `libplacebo` with `bt.2446a` tonemapping);
     - Added `MP3 320`, `FLAC`, `ALAC`, and `WAV` audio options;
     - Stream mapping follows the input's actual streams (read with ffprobe): a simple file with one video and one audio stream gets a plain command without extra `-map` options, and the encoder always targets the main video stream, even when cover art comes first;
     - Picture-based subtitles (PGS, VobSub, DVB) are left out of MP4 / MOV outputs instead of failing the conversion;
