@@ -1,5 +1,12 @@
 # QuickFFSync - Changelog
 
+## [2.0.1] - 2026-12-15
+- **Conversion**:
+    - Increased `-probesize` (`50M`) and `-analyzeduration` (`20M`) for FFmpeg and FFprobe so containers with delayed audio or subtitle streams are detected reliably;
+    - Updated the **HDR to SDR** quick filter (`zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`);
+    - Omitted `-hwaccel_output_format:v` when CPU `tonemap=` runs without `hwdownload` (and without an explicit `-pix_fmt:v`), allowing native 10-bit frames to reach CPU filters instead of forcing `nv12` or GPU surfaces;
+    - Automatically set BT.709 / TV-range color tags (`-colorspace bt709`, `-color_primaries bt709`, `-color_trc bt709`, `-color_range tv`) when `tonemap=` is active, unless already specified in Additional Options.
+
 ## [2.0.0] - 2026-12-03
 - **Rewritten in Rust**:
     - QuickFFSync has been rewritten from Python (CustomTkinter) in Rust (egui). The interface, settings and presets stay the same;
