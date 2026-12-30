@@ -1,5 +1,9 @@
 # QuickFFSync - Changelog
 
+## [2.0.2] - 2026-12-31
+- **Fixes**:
+    - Fixed trim slider thumbnail delays by requesting repaints on press/drag, cancelling stale in-flight `ffmpeg` processes, lowering per-attempt timeout to 2 seconds, and falling back to `-noaccurate_seek` on empty output or timeout (keeping QSV `nv12` / `p010le` with CPU fallback).
+
 ## [2.0.1] - 2026-12-15
 - **Conversion**:
     - Increased `-probesize` (`50M`) and `-analyzeduration` (`20M`) for FFmpeg and FFprobe so containers with delayed audio or subtitle streams are detected reliably;

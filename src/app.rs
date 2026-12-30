@@ -1844,7 +1844,7 @@ impl QuickFfsyncApp {
             if secs >= d { (d - 0.1).max(0.0) } else { secs }
         });
         let moved = slider.dragged() && duration.is_some() && ui.input(|i| i.pointer.delta().x != 0.0);
-        self.thumbnail.track(slider.rect, held, moved, x, seconds);
+        self.thumbnail.track(ui.ctx(), slider.rect, held, moved, x, seconds);
         if place(ui, sub_rect(f, 692.0, 10.0, 30.0, 30.0), |ui| reset_button(ui, vec2(30.0, 30.0)))
             .clicked()
         {
